@@ -6,15 +6,18 @@ An open-source (GPL-3.0) add-on fix module for **Storage Isolation (Zygisk Enhan
 
 ## What It Fixes
 
-1. **Background apps losing media access (Android 13+)**
+1. **Background apps losing media access & folder detachment (Android 13+)**
    - Prevents system remount events and background cache reclamation from detaching isolated storage mounts.
+   - Automatically recovers shared folder mounts for running isolated apps if the system media service restarts, without running any extra background daemon or polling loop.
    - Keeps system service and media provider hooks working across Android 14–17.
    - Fixes missing media permission updates on Android 13+ (including Android 14+ selected-photo access).
-2. **100% CPU usage & battery drain (Android 16+ / ColorOS)**
+2. **Preventing storage isolation leaks through system providers**
+   - Blocks isolated apps from reading, modifying, or writing files outside their allowed folders through system media and download providers (including batch operations, file-handle opens, and path traversal tricks).
+3. **100% CPU usage & battery drain (Android 16+ / ColorOS)**
    - Fixes an infinite loop in the Zygisk companion when an app process disconnects unexpectedly.
-3. **Empty app list in Manager (Android 17)**
+4. **Empty app list in Manager (Android 17)**
    - Adapts app-list queries to Android 17's updated package manager return type so the list loads at full native speed.
-4. **Stability & security hardening**
+5. **Stability & security hardening**
    - Prevents race conditions when the core service restarts, fixes a file descriptor leak when creating `.nomedia`, adds null-safety guards for media/download queries, restricts unauthorized file-monitor log writes, and preserves SELinux labels during atomic file replacement.
 
 ## How It Works (Zero Copyright Conflict)

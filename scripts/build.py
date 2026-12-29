@@ -157,23 +157,63 @@ def build_compat_main(java: str, javac: str, android_jar: str, d8_jar: str, dexd
         os.makedirs(d, exist_ok=True)
 
     stubs = {
-        "a1.java": (
+        "rikka/storageisolation/a1.java": (
             "package rikka.storageisolation; import android.os.IBinder; import java.util.Set; "
             "import java.util.concurrent.atomic.AtomicBoolean; "
             "public final class a1 { public static Set<Integer> a; public static AtomicBoolean b; public static IBinder c; }"
         ),
-        "i0.java": (
+        "rikka/storageisolation/i0.java": (
             "package rikka.storageisolation; import android.os.IInterface; "
             "public interface i0 extends IInterface {}"
         ),
-        "d1.java": (
-            "package rikka.storageisolation; import java.util.Map; "
-            "public final class d1 { public static i0 b; public static Map<String, Object> a; }"
+        "rikka/storageisolation/ModulePackageConfig.java": (
+            "package rikka.storageisolation; import android.util.ArraySet; import java.util.ArrayList; "
+            "public class ModulePackageConfig { public String a; public int b; public int c; public int d; "
+            "public String e; public ArrayList f; public ArraySet g; public ArraySet h; }"
         ),
-        "f0.java": "package rikka.storageisolation; public final class f0 { public static void b(String... s) {} }",
-        "u0.java": "package rikka.storageisolation; import android.os.IBinder; public class u0 { public IBinder c(String s, IBinder b) { return b; } }",
-        "m0.java": "package rikka.storageisolation; public final class m0 { public static m0 b; public String a; }",
-        "h1.java": (
+        "rikka/storageisolation/d1.java": (
+            "package rikka.storageisolation; import java.util.Map; "
+            "public final class d1 { public static i0 b; public static Map<String, ModulePackageConfig> a; "
+            "public static ModulePackageConfig a(int uid) { return null; } }"
+        ),
+        "rikka/storageisolation/r0.java": "package rikka.storageisolation; public final class r0 { public static int a; }",
+        "rikka/storageisolation/f0.java": "package rikka.storageisolation; public final class f0 { public static void b(String... s) {} }",
+        "rikka/storageisolation/u0.java": "package rikka.storageisolation; import android.os.IBinder; public class u0 { public IBinder c(String s, IBinder b) { return b; } }",
+        "rikka/storageisolation/m0.java": "package rikka.storageisolation; public final class m0 { public static m0 b; public String a; }",
+        "rikka/storageisolation/h.java": "package rikka.storageisolation; public interface h {}",
+        "rikka/storageisolation/m.java": (
+            "package rikka.storageisolation; import android.content.ContentValues; import android.net.Uri; import android.os.Bundle; "
+            "public final class m { public String a; public Uri b; public ContentValues c; public Bundle d; }"
+        ),
+        "rikka/storageisolation/e.java": (
+            "package rikka.storageisolation; import android.os.Binder; "
+            "public class e extends Binder { public Binder a; }"
+        ),
+        "rikka/storageisolation/s.java": (
+            "package rikka.storageisolation; import android.content.ContentProviderNative; "
+            "public final class s extends e { public ContentProviderNative b; }"
+        ),
+        "rikka/storageisolation/r.java": (
+            "package rikka.storageisolation; import android.content.ContentProviderNative; import android.content.IContentProvider; "
+            "public final class r extends ContentProviderNative { public IContentProvider a; public h b; }"
+        ),
+        "rikka/storageisolation/q.java": (
+            "package rikka.storageisolation; import android.content.ContentProviderNative; import android.content.IContentProvider; "
+            "public final class q extends ContentProviderNative { public IContentProvider a; public h b; }"
+        ),
+        "rikka/storageisolation/o.java": (
+            "package rikka.storageisolation; import android.content.ContentProviderNative; import android.content.IContentProvider; "
+            "public final class o extends ContentProviderNative { public IContentProvider a; public h b; }"
+        ),
+        "rikka/storageisolation/q0.java": (
+            "package rikka.storageisolation; import android.net.Uri; "
+            "public final class q0 implements h { public static final q0 a = new q0(); public static String f(Uri u) { return null; } }"
+        ),
+        "rikka/storageisolation/v.java": (
+            "package rikka.storageisolation; "
+            "public final class v implements h { public static final v a = new v(); }"
+        ),
+        "rikka/storageisolation/h1.java": (
             "package rikka.storageisolation; import android.os.*; import java.io.FileDescriptor; "
             "public final class h1 { public static class a implements IBinder { public int a; "
             "public String getInterfaceDescriptor(){return \"\";} public boolean pingBinder(){return false;} "
@@ -182,10 +222,22 @@ def build_compat_main(java: str, javac: str, android_jar: str, d8_jar: str, dexd
             "public boolean transact(int c,Parcel d,Parcel r,int f){return true;} "
             "public void linkToDeath(DeathRecipient r,int f){} public boolean unlinkToDeath(DeathRecipient r,int f){return false;} } }"
         ),
+        "android/os/ICancellationSignal.java": "package android.os; public interface ICancellationSignal {}",
+        "android/content/IContentProvider.java": (
+            "package android.content; import android.database.Cursor; import android.net.Uri; import android.os.Bundle; "
+            "import android.os.ICancellationSignal; import android.os.RemoteException; "
+            "public interface IContentProvider { "
+            "Cursor query(AttributionSource a, Uri u, String[] p, Bundle b, ICancellationSignal s) throws RemoteException; "
+            "Cursor query(String pkg, String tag, Uri u, String[] p, Bundle b, ICancellationSignal s) throws RemoteException; "
+            "Cursor query(String pkg, Uri u, String[] p, Bundle b, ICancellationSignal s) throws RemoteException; }"
+        ),
+        "android/content/ContentProviderNative.java": "package android.content; import android.os.Binder; public abstract class ContentProviderNative extends Binder {}",
     }
+    stubs_root = os.path.join(work, "stubs")
     srcs = []
-    for name, content in stubs.items():
-        p = os.path.join(stubs_dir, name)
+    for rel, content in stubs.items():
+        p = os.path.join(stubs_root, rel.replace("/", os.sep))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "w", encoding="utf-8", newline="\n") as f:
             f.write(content + "\n")
         srcs.append(p)
@@ -209,7 +261,7 @@ def build_compat_server(java: str, javac: str, android_jar: str, d8_jar: str, de
         os.makedirs(d, exist_ok=True)
 
     stubs = {
-        "x2.java": (
+        "rikka/storageisolation/x2.java": (
             "package rikka.storageisolation;\n"
             "public final class x2 {\n"
             "    public static void \u6ca1\u6536\u732b\u62b1\u6795(String perm, String pkg, int uid) {}\n"
@@ -217,24 +269,61 @@ def build_compat_server(java: str, javac: str, android_jar: str, d8_jar: str, de
             "    public static void \u597d\u997f\u5440(int userId, int targetSdk, String perm, String pkg) {}\n"
             "}\n"
         ),
-        "i0.java": (
+        "rikka/storageisolation/h0.java": (
             "package rikka.storageisolation;\n"
+            "import android.util.Pair;\n"
+            "import java.util.List;\n"
+            "import java.util.Set;\n"
+            "public final class h0 {\n"
+            "    public Set<Pair<String, String>> \u53ea\u662f\u8def\u8fc7\u7684\u9b54\u6cd5\u5c11\u5973;\n"
+            "    public String \u540e\u65b9\u9c7c\u96f7\u63a5\u8fd1;\n"
+            "    public Set<Pair<String, String>> \u55e1\u55e1\u55e1;\n"
+            "    public int \u574f\u8036;\n"
+            "    public String \u597d\u997f\u5440;\n"
+            "    public List<String> \u8896\u5b50\u5c55\u5f00;\n"
+            "}\n"
+        ),
+        "rikka/storageisolation/i0.java": (
+            "package rikka.storageisolation;\n"
+            "import java.util.Map;\n"
             "import java.util.Set;\n"
             "public final class i0 {\n"
             "    public static Set<Integer> \u6ca1\u6536\u732b\u62b1\u6795;\n"
+            "    public static Map<Integer, h0> \u8868\u4ee5\u4e3a\u9171\u5c31\u8d62\u5566;\n"
             "}\n"
         ),
-        "v2.java": (
+        "rikka/storageisolation/l0.java": (
+            "package rikka.storageisolation;\n"
+            "import java.util.List;\n"
+            "import java.util.Set;\n"
+            "public final class l0 {\n"
+            "    public static int \u6ca1\u6536\u732b\u62b1\u6795(String a, int b, int c, String d, long e, String f, List g, Set h, Set i) { return 0; }\n"
+            "}\n"
+        ),
+        "rikka/storageisolation/v2.java": (
             "package rikka.storageisolation;\n"
             "public final class v2 {\n"
             "    public static int \u574f\u8036() { return -1; }\n"
             "    public static int \u7830\u7830\u7830() { return -1; }\n"
             "}\n"
         ),
+        "rikka/storageisolation/server/e.java": (
+            "package rikka.storageisolation.server;\n"
+            "import java.util.concurrent.ExecutorService;\n"
+            "public final class e {\n"
+            "    public static ExecutorService \u7259\u818f\u56de\u6536;\n"
+            "    public String \u6ca1\u6536\u732b\u62b1\u6795;\n"
+            "    public boolean \u5192\u6ce1\u6ce1;\n"
+            "    public boolean \u6ca1\u6709\u94b1\u94b1;\n"
+            "    public int \u545c\u545c\u545c;\n"
+            "}\n"
+        ),
     }
+    stubs_root = os.path.join(work, "stubs")
     srcs = []
-    for name, content in stubs.items():
-        p = os.path.join(stubs_dir, name)
+    for rel, content in stubs.items():
+        p = os.path.join(stubs_root, rel.replace("/", os.sep))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "w", encoding="utf-8", newline="\n") as f:
             f.write(content)
         srcs.append(p)

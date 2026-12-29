@@ -105,7 +105,7 @@ final class DexPatcher {
         DexBackedDexFile origDex = new DexBackedDexFile(DEX_OPCODES, origBytes);
         DexBackedDexFile compatDex = new DexBackedDexFile(DEX_OPCODES, Main.readAllBytes(compatDexFile));
 
-        int[] hitCounts = new int[8]; // Track all 8 patched classes
+        int[] hitCounts = new int[10]; // Track all 10 patched classes
         List<ClassDef> outClasses = new ArrayList<>();
         for (ClassDef cd : origDex.getClasses()) {
             String t = cd.getType();
@@ -133,6 +133,12 @@ final class DexPatcher {
             } else if ("Lrikka/storageisolation/c1;".equals(t)) {
                 outClasses.add(patchC1(cd));
                 hitCounts[7]++;
+            } else if ("Lrikka/storageisolation/s;".equals(t)) {
+                outClasses.add(patchS(cd));
+                hitCounts[8]++;
+            } else if ("Lrikka/storageisolation/v;".equals(t)) {
+                outClasses.add(patchV(cd));
+                hitCounts[9]++;
             } else {
                 outClasses.add(cd);
             }
@@ -657,7 +663,18 @@ final class DexPatcher {
         int patched = 0;
         List<Method> methods = new ArrayList<>();
         for (Method m : cd.getMethods()) {
-            if (("d".equals(m.getName()) || "e".equals(m.getName())) && m.getImplementation() != null) {
+            if ("b".equals(m.getName())
+                    && m.getParameterTypes().size() == 1
+                    && "Lrikka/storageisolation/m;".equals(m.getParameterTypes().get(0))
+                    && m.getImplementation() != null) {
+                MutableMethodImplementation impl = new MutableMethodImplementation(m.getImplementation());
+                int regM = impl.getRegisterCount() - 1; // p1
+                impl.addInstruction(0, new BuilderInstruction35c(
+                        Opcode.INVOKE_STATIC, 1, regM, 0, 0, 0, 0,
+                        mref(T_COMPAT, "guardMediaUpdate", "V", "Lrikka/storageisolation/m;")));
+                methods.add(replaceImpl(m, impl));
+                patched++;
+            } else if (("d".equals(m.getName()) || "e".equals(m.getName())) && m.getImplementation() != null) {
                 MutableMethodImplementation impl = new MutableMethodImplementation(m.getImplementation());
                 List<BuilderInstruction> insns = impl.getInstructions();
                 int found = 0;
@@ -682,8 +699,67 @@ final class DexPatcher {
                 methods.add(m);
             }
         }
-        if (patched != 2) {
-            throw new IOException("q0 expected 2 patched methods, got " + patched);
+        if (patched != 3) {
+            throw new IOException("q0 expected 3 patched methods (b, d, e), got " + patched);
+        }
+        return replaceMethods(cd, methods);
+    }
+
+    private static ClassDef patchS(ClassDef cd) throws IOException {
+        int patched = 0;
+        List<Method> methods = new ArrayList<>();
+        for (Method m : cd.getMethods()) {
+            if ("onTransact".equals(m.getName()) && m.getImplementation() != null) {
+                MutableMethodImplementation impl = new MutableMethodImplementation(m.getImplementation());
+                int regs = impl.getRegisterCount(); // 7: v0=0, v1=1, p0=2..p4=6
+                int regV0 = 0;
+                int regP0 = regs - 5;
+                int regP1 = regs - 4;
+                int regP2 = regs - 3;
+                int regP3 = regs - 2;
+                int regP4 = regs - 1;
+                Label cont = impl.newLabelForIndex(0);
+                impl.addInstruction(0, new BuilderInstruction35c(
+                        Opcode.INVOKE_STATIC, 5, regP0, regP1, regP2, regP3, regP4,
+                        mref(T_COMPAT, "guardContentProviderTransact", "Z",
+                                "Lrikka/storageisolation/s;", "I", "Landroid/os/Parcel;", "Landroid/os/Parcel;", "I")));
+                impl.addInstruction(1, new BuilderInstruction11x(Opcode.MOVE_RESULT, regV0));
+                impl.addInstruction(2, new BuilderInstruction21t(Opcode.IF_EQZ, regV0, cont));
+                impl.addInstruction(3, new BuilderInstruction11n(Opcode.CONST_4, regV0, 1));
+                impl.addInstruction(4, new BuilderInstruction11x(Opcode.RETURN, regV0));
+                methods.add(replaceImpl(m, impl));
+                patched++;
+            } else {
+                methods.add(m);
+            }
+        }
+        if (patched != 1) {
+            throw new IOException("s expected 1 patched onTransact, got " + patched);
+        }
+        return replaceMethods(cd, methods);
+    }
+
+    private static ClassDef patchV(ClassDef cd) throws IOException {
+        int patched = 0;
+        List<Method> methods = new ArrayList<>();
+        for (Method m : cd.getMethods()) {
+            if ("f".equals(m.getName())
+                    && m.getParameterTypes().size() == 3
+                    && "Landroid/content/ContentValues;".equals(m.getParameterTypes().get(2))
+                    && m.getImplementation() != null) {
+                MutableMethodImplementation impl = new MutableMethodImplementation(m.getImplementation());
+                int regCv = impl.getRegisterCount() - 1; // p2 = v15
+                impl.addInstruction(0, new BuilderInstruction35c(
+                        Opcode.INVOKE_STATIC, 1, regCv, 0, 0, 0, 0,
+                        mref(T_COMPAT, "sanitizeDownloadHint", "V", "Landroid/content/ContentValues;")));
+                methods.add(replaceImpl(m, impl));
+                patched++;
+            } else {
+                methods.add(m);
+            }
+        }
+        if (patched != 1) {
+            throw new IOException("v expected 1 patched f, got " + patched);
         }
         return replaceMethods(cd, methods);
     }
@@ -792,6 +868,7 @@ final class DexPatcher {
     private static ClassDef patchServerE(ClassDef cd) throws IOException {
         int patchedGetApps = 0;
         int patchedInsertFm = 0;
+        int patchedMediaHook = 0;
         List<Method> methods = new ArrayList<>();
         for (Method m : cd.getMethods()) {
             if (m.getImplementation() != null && containsMethodCall(m.getImplementation(),
@@ -829,12 +906,44 @@ final class DexPatcher {
                 impl.addInstruction(uidMoveIdx + 4, new BuilderInstruction10x(Opcode.RETURN_VOID));
                 methods.add(replaceImpl(m, impl));
                 patchedInsertFm++;
+            } else if ("y".equals(m.getName())
+                    && m.getParameterTypes().size() == 4
+                    && "I".equals(m.getParameterTypes().get(0))
+                    && "I".equals(m.getParameterTypes().get(1))
+                    && m.getImplementation() != null) {
+                MutableMethodImplementation impl = new MutableMethodImplementation(m.getImplementation());
+                List<BuilderInstruction> insns = impl.getInstructions();
+                // Locate `invoke-static {v0, v14}, v2->后方鱼雷接近; move-result v14; if-eqz v14, :skip`
+                int ifEqzIdx = -1;
+                int regUid = -1;
+                for (int i = 0; i + 2 < insns.size(); i++) {
+                    if (isMethodCall(insns.get(i), "Lrikka/storageisolation/v2;", "\u540e\u65b9\u9c7c\u96f7\u63a5\u8fd1")
+                            && insns.get(i + 1).getOpcode() == Opcode.MOVE_RESULT
+                            && insns.get(i + 2).getOpcode() == Opcode.IF_EQZ) {
+                        regUid = ((FiveRegisterInstruction) insns.get(i)).getRegisterC();
+                        ifEqzIdx = i + 2;
+                        break;
+                    }
+                }
+                if (ifEqzIdx < 0 || regUid < 0) {
+                    throw new IOException("server/e.y: v2.isMediaProviderUid check not found");
+                }
+                // Instruction 0 is `move-object/from16 v1, p0` -> read destination register holding `this`
+                int regThis = ((TwoRegisterInstruction) insns.get(0)).getRegisterA();
+                // Insert right after `if-eqz` (fall-through inside the MediaProvider-only branch)
+                impl.addInstruction(ifEqzIdx + 1, new BuilderInstruction35c(
+                        Opcode.INVOKE_STATIC, 2, regThis, regUid, 0, 0, 0,
+                        mref(T_SERVER_COMPAT, "onMediaProviderStarted", "V",
+                                "Lrikka/storageisolation/server/e;", "I")));
+                methods.add(replaceImpl(m, impl));
+                patchedMediaHook++;
             } else {
                 methods.add(m);
             }
         }
-        if (patchedGetApps != 1 || patchedInsertFm != 1) {
-            throw new IOException("server/e patch counts mismatch: getApps=" + patchedGetApps + ", l=" + patchedInsertFm);
+        if (patchedGetApps != 1 || patchedInsertFm != 1 || patchedMediaHook != 1) {
+            throw new IOException("server/e patch counts mismatch: getApps=" + patchedGetApps
+                    + ", l=" + patchedInsertFm + ", y=" + patchedMediaHook);
         }
         return replaceMethods(cd, methods);
     }
@@ -1191,7 +1300,15 @@ final class DexPatcher {
                 stripped.add(replaceImpl(m, clean));
             }
         }
-        return replaceMethods(cd, stripped);
+        return new ImmutableClassDef(
+                cd.getType(),
+                cd.getAccessFlags(),
+                cd.getSuperclass(),
+                cd.getInterfaces(),
+                null,
+                cd.getAnnotations(),
+                cd.getFields(),
+                stripped);
     }
 
     private static Method replaceImpl(Method m, MethodImplementation impl) {

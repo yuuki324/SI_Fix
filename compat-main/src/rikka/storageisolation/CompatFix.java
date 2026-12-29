@@ -1,6 +1,6 @@
 /*
  * SI_Fix - Compatibility & Reliability Fix for Storage Isolation v29.0.1
- * Copyright (C) 2026 SI_Fix Contributors
+ * Copyright (C) 2026 yuuki324
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -9,23 +9,46 @@
  */
 package rikka.storageisolation;
 
+import android.content.AttributionSource;
+import android.content.ContentProviderNative;
+import android.content.ContentProviderOperation;
+import android.content.ContentValues;
+import android.content.IContentProvider;
+import android.content.res.AssetFileDescriptor;
+import android.database.Cursor;
+import android.net.Uri;
 import android.os.Binder;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.IBinder;
 import android.os.Parcel;
+import android.os.ParcelFileDescriptor;
 import android.os.RemoteException;
+import android.system.Os;
+import android.text.TextUtils;
 import android.util.Log;
+import android.util.Pair;
+import java.io.Closeable;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /**
- * Clean-room compatibility and hardening helper merged into main.dex on-device.
+ * Clean-room compatibility, hardening, and Provider Guard helper merged into main.dex on-device.
  */
 public final class CompatFix {
+    private static final int TX_OPEN_FILE = 14;
+    private static final int TX_OPEN_ASSET_FILE = 15;
+    private static final int TX_APPLY_BATCH = 20;
+    private static final int TX_OPEN_TYPED_ASSET_FILE = 23;
+
     private static volatile boolean sVoldTxInitialized = false;
     private static int sTxRemountAppStorageDirs = -1;
     private static int sTxUnmountAppStorageDirs = -1;
@@ -39,6 +62,11 @@ public final class CompatFix {
     private static volatile Method sCachedPmMethodApp;
     private static volatile Class<?> sCachedSliceClass;
     private static volatile Method sCachedSliceGetList;
+
+    private static volatile boolean sCpoFieldsResolved = false;
+    private static Field sCpoValuesField;
+    private static Field sCpoValuesBackRefField;
+    private static volatile String sSelfPackageName;
 
     private static final Object sServiceBinderLock = new Object();
     private static IBinder sCurrentServiceBinder;
@@ -347,5 +375,792 @@ public final class CompatFix {
 
     public static boolean isExternalVolume(String volume) {
         return "external".equals(volume) || "external_primary".equals(volume);
+    }
+
+    // =========================================================================
+    // Clean-Room Provider Guard (zero daemon, zero kprobe, zero POSIX I/O cost)
+    // =========================================================================
+
+    /**
+     * Hooked at entry of s.onTransact(code, data, reply, flags).
+     * Guards openFile(14), openAssetFile(15), openTypedAssetFile(23), and applyBatch(20)
+     * for isolated apps on MediaProvider / DownloadProvider.
+     */
+    public static boolean guardContentProviderTransact(
+            s proxy, int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+        if (code != TX_OPEN_FILE
+                && code != TX_OPEN_ASSET_FILE
+                && code != TX_OPEN_TYPED_ASSET_FILE
+                && code != TX_APPLY_BATCH) {
+            return false;
+        }
+        int callingUid = Binder.getCallingUid();
+        if (callingUid == r0.a || data == null || reply == null) {
+            return false;
+        }
+        ModulePackageConfig cfg = d1.a(callingUid);
+        if (cfg == null) {
+            return false;
+        }
+        ContentProviderNative nativeProxy = proxy.b;
+        h handler = getHandler(nativeProxy);
+        boolean isMedia = (handler == q0.a);
+        boolean isDownload = (handler == v.a);
+        if (!isMedia && !isDownload) {
+            return false;
+        }
+
+        if (code == TX_APPLY_BATCH) {
+            return guardApplyBatch(proxy, nativeProxy, code, data, reply, flags, callingUid, cfg, isMedia);
+        }
+        if (!isMedia) {
+            return false;
+        }
+        return guardMediaOpenFile(proxy, nativeProxy, code, data, reply, flags, callingUid, cfg);
+    }
+
+    private static boolean guardMediaOpenFile(
+            s proxy, ContentProviderNative nativeProxy, int code, Parcel data, Parcel reply, int flags,
+            int callingUid, ModulePackageConfig cfg) throws RemoteException {
+        int dataPos = data.dataPosition();
+        Uri uri;
+        String mode;
+        try {
+            skipProviderCallerHeader(data);
+            uri = Uri.CREATOR.createFromParcel(data);
+            mode = (code == TX_OPEN_TYPED_ASSET_FILE) ? "r" : data.readString();
+        } catch (Throwable th) {
+            data.setDataPosition(dataPos);
+            return false;
+        } finally {
+            data.setDataPosition(dataPos);
+        }
+
+        if (uri == null || !"media".equals(uri.getAuthority()) || !isExternalVolume(q0.f(uri))) {
+            return false;
+        }
+
+        int userId = callingUid / 100000;
+        boolean isWrite = mode != null && (mode.indexOf('w') >= 0 || mode.indexOf('t') >= 0);
+        boolean isTrunc = mode != null && mode.indexOf('t') >= 0;
+
+        // Pre-open check: identify ownership and block destructive write/truncate before provider touches disk
+        IContentProvider provider = getUnderlyingProvider(nativeProxy);
+        PreCheckResult pre = preCheckMediaUri(provider, uri, userId, cfg);
+        if (!pre.owned && isWrite) {
+            if (pre.decided && !pre.allowed) {
+                writeDeniedException(reply, "openFile(" + mode + ") pre-check denied", uri, callingUid);
+                return true;
+            }
+            if (isTrunc && !pre.decided) {
+                writeDeniedException(reply, "openFile(" + mode + ") truncate pre-check uncertain", uri, callingUid);
+                return true;
+            }
+        }
+
+        // Forward to real MediaProvider Binder
+        data.setDataPosition(dataPos);
+        boolean handled = proxy.a.transact(code, data, reply, flags);
+        if (!handled) {
+            return false;
+        }
+
+        // Post-open FD real-path verification via /proc/self/fd/<fd>
+        reply.setDataPosition(0);
+        if (reply.dataSize() < 4 || reply.readInt() != 0) {
+            reply.setDataPosition(0);
+            return true; // Exception already written by MediaProvider
+        }
+        if (reply.dataAvail() < 4 || reply.readInt() == 0) {
+            reply.setDataPosition(0);
+            return true; // Null result
+        }
+
+        ParcelFileDescriptor pfd = null;
+        AssetFileDescriptor afd = null;
+        try {
+            if (code == TX_OPEN_FILE) {
+                pfd = ParcelFileDescriptor.CREATOR.createFromParcel(reply);
+            } else {
+                afd = AssetFileDescriptor.CREATOR.createFromParcel(reply);
+                if (afd != null) {
+                    pfd = afd.getParcelFileDescriptor();
+                }
+            }
+            if (pfd == null) {
+                reply.setDataPosition(0);
+                return true;
+            }
+            int fd = pfd.getFd();
+            if (fd < 0 || pre.owned) {
+                reply.setDataPosition(0);
+                return true;
+            }
+            String realPath = null;
+            try {
+                realPath = Os.readlink("/proc/self/fd/" + fd);
+            } catch (Throwable ignored) {
+            }
+            if (!isFdPathAllowed(realPath, uri, userId, cfg)) {
+                closeQuietly(afd != null ? afd : pfd);
+                afd = null;
+                pfd = null;
+                reply.setDataPosition(0);
+                reply.setDataSize(0);
+                writeDeniedException(reply, "fd outside allowed scope: " + realPath, uri, callingUid);
+                return true;
+            }
+            reply.setDataPosition(0);
+            return true;
+        } catch (Throwable th) {
+            Log.w(m0.b.a, "ProviderGuard: post-open inspect error", th);
+            reply.setDataPosition(0);
+            return true;
+        } finally {
+            closeQuietly(afd != null ? afd : pfd);
+        }
+    }
+
+    private static boolean guardApplyBatch(
+            s proxy, ContentProviderNative nativeProxy, int code, Parcel data, Parcel reply, int flags,
+            int callingUid, ModulePackageConfig cfg, boolean isMedia) throws RemoteException {
+        int dataPos = data.dataPosition();
+        List<ContentProviderOperation> ops;
+        try {
+            skipProviderCallerHeader(data);
+            data.readString(); // authority
+            int count = data.readInt();
+            if (count <= 0 || count > 4096) {
+                data.setDataPosition(dataPos);
+                return false;
+            }
+            ops = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                ops.add(ContentProviderOperation.CREATOR.createFromParcel(data));
+            }
+        } catch (Throwable th) {
+            data.setDataPosition(dataPos);
+            return false;
+        } finally {
+            data.setDataPosition(dataPos);
+        }
+
+        int userId = callingUid / 100000;
+        IContentProvider provider = getUnderlyingProvider(nativeProxy);
+        resolveCpoFields();
+
+        for (int i = 0; i < ops.size(); i++) {
+            ContentProviderOperation op = ops.get(i);
+            if (op == null) {
+                continue;
+            }
+            Uri uri = op.getUri();
+            if (uri == null) {
+                continue;
+            }
+            if (isMedia) {
+                if (!"media".equals(uri.getAuthority()) || !isExternalVolume(q0.f(uri))) {
+                    continue;
+                }
+                if (hasBackRefValues(op)) {
+                    writeDeniedException(reply, "applyBatch back-reference values denied", uri, callingUid);
+                    return true;
+                }
+                ContentValues cv = getCpoValues(op);
+                if (op.isInsert() || op.isUpdate()) {
+                    if (!isContentValuesAllowedForMedia(uri, cv, op.isInsert(), userId, cfg)) {
+                        writeDeniedException(reply, "applyBatch write outside allowed scope", uri, callingUid);
+                        return true;
+                    }
+                } else if (op.isDelete()) {
+                    PreCheckResult pre = preCheckMediaUri(provider, uri, userId, cfg);
+                    if (!pre.owned && (!pre.decided || !pre.allowed)) {
+                        writeDeniedException(reply, "applyBatch delete outside allowed scope", uri, callingUid);
+                        return true;
+                    }
+                }
+            } else {
+                // DownloadProvider applyBatch
+                if (op.isInsert() || op.isUpdate()) {
+                    ContentValues cv = getCpoValues(op);
+                    if (cv != null) {
+                        String hint = cv.getAsString("hint");
+                        if (hint != null && !isDownloadHintAllowed(hint, userId, cfg)) {
+                            writeDeniedException(reply, "applyBatch download hint outside allowed scope", uri, callingUid);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // All batch operations validated; forward cleanly to original provider
+        data.setDataPosition(dataPos);
+        return proxy.a.transact(code, data, reply, flags);
+    }
+
+    /**
+     * Hooked into q0.b(m) to enforce fail-closed rejection on MediaProvider update()
+     * when an isolated app attempts to move or place _data / relative_path outside allowed folders.
+     */
+    public static void guardMediaUpdate(m updateReq) {
+        if (updateReq == null || updateReq.c == null || updateReq.b == null) {
+            return;
+        }
+        int callingUid = Binder.getCallingUid();
+        if (callingUid == r0.a) {
+            return;
+        }
+        Uri uri = updateReq.b;
+        if (!isExternalVolume(q0.f(uri))) {
+            return;
+        }
+        ModulePackageConfig cfg = d1.a(callingUid);
+        if (cfg == null) {
+            return;
+        }
+        ContentValues cv = updateReq.c;
+        boolean hasData = cv.containsKey("_data") && !TextUtils.isEmpty(cv.getAsString("_data"));
+        boolean hasRel = cv.containsKey("relative_path") && !TextUtils.isEmpty(cv.getAsString("relative_path"));
+        if (!hasData && !hasRel) {
+            return; // Metadata-only update (e.g. IS_PENDING, TITLE) -> allow
+        }
+        int userId = callingUid / 100000;
+        if (!isContentValuesAllowedForMedia(uri, cv, false, userId, cfg)) {
+            Log.w(m0.b.a, "ProviderGuard: blocked media update placement uri=" + uri + " uid=" + callingUid);
+            throw new SecurityException("Storage Isolation: update target outside allowed folders");
+        }
+    }
+
+    /**
+     * Hooked at entry of v.f(String, ModulePackageConfig, ContentValues) to canonicalize
+     * DownloadProvider "hint" file:// URIs and block ".." path traversal before prefix checks.
+     */
+    public static void sanitizeDownloadHint(ContentValues cv) {
+        if (cv == null) {
+            return;
+        }
+        String hint = cv.getAsString("hint");
+        if (hint == null || (hint.indexOf("..") < 0 && hint.indexOf('\\') < 0)) {
+            return;
+        }
+        try {
+            Uri parsed = Uri.parse(hint);
+            if (!"file".equalsIgnoreCase(parsed.getScheme())) {
+                return;
+            }
+            String rawPath = parsed.getPath();
+            if (TextUtils.isEmpty(rawPath)) {
+                return;
+            }
+            String canonical = canonicalizeLexicalPath(rawPath);
+            if (canonical != null && !canonical.equals(rawPath)) {
+                cv.put("hint", "file://" + canonical);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Provider Guard internal helpers
+    // -------------------------------------------------------------------------
+
+    private static final class PreCheckResult {
+        final boolean owned;
+        final boolean decided;
+        final boolean allowed;
+
+        PreCheckResult(boolean owned, boolean decided, boolean allowed) {
+            this.owned = owned;
+            this.decided = decided;
+            this.allowed = allowed;
+        }
+    }
+
+    private static PreCheckResult preCheckMediaUri(
+            IContentProvider provider, Uri uri, int userId, ModulePackageConfig cfg) {
+        if (provider == null || uri == null) {
+            return new PreCheckResult(false, false, false);
+        }
+        // Only item URIs (ending with numeric ID) can be reliably pre-queried
+        String lastSeg = uri.getLastPathSegment();
+        if (TextUtils.isEmpty(lastSeg) || !TextUtils.isDigitsOnly(lastSeg)) {
+            return new PreCheckResult(false, false, false);
+        }
+        long token = Binder.clearCallingIdentity();
+        Cursor cursor = null;
+        try {
+            String[] proj = (Build.VERSION.SDK_INT >= 29)
+                    ? new String[]{"_data", "relative_path", "owner_package_name"}
+                    : new String[]{"_data"};
+            cursor = queryDirect(provider, uri, proj);
+            if (cursor == null || !cursor.moveToFirst()) {
+                return new PreCheckResult(false, false, false);
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                int ownerIdx = cursor.getColumnIndex("owner_package_name");
+                if (ownerIdx >= 0) {
+                    String owner = cursor.getString(ownerIdx);
+                    if (owner != null && owner.equals(cfg.a)) {
+                        return new PreCheckResult(true, true, true);
+                    }
+                }
+            }
+            int dataIdx = cursor.getColumnIndex("_data");
+            String dataPath = (dataIdx >= 0) ? cursor.getString(dataIdx) : null;
+            if (!TextUtils.isEmpty(dataPath)) {
+                return new PreCheckResult(false, true, isFdPathAllowed(dataPath, uri, userId, cfg));
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                int relIdx = cursor.getColumnIndex("relative_path");
+                String relPath = (relIdx >= 0) ? cursor.getString(relIdx) : null;
+                if (!TextUtils.isEmpty(relPath)) {
+                    String synth = "/storage/emulated/" + userId + "/" + relPath;
+                    return new PreCheckResult(false, true, isFdPathAllowed(synth, uri, userId, cfg));
+                }
+            }
+            return new PreCheckResult(false, false, false);
+        } catch (Throwable ignored) {
+            return new PreCheckResult(false, false, false);
+        } finally {
+            closeQuietly(cursor);
+            Binder.restoreCallingIdentity(token);
+        }
+    }
+
+    private static String getSelfPackageName() {
+        String pkg = sSelfPackageName;
+        if (pkg != null) {
+            return pkg;
+        }
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object res = at.getMethod("currentPackageName").invoke(null);
+            if (res instanceof String && !TextUtils.isEmpty((String) res)) {
+                pkg = (String) res;
+            }
+        } catch (Throwable ignored) {
+        }
+        if (pkg == null) {
+            pkg = (Build.VERSION.SDK_INT >= 30)
+                    ? "com.android.providers.media.module"
+                    : "com.android.providers.media";
+        }
+        sSelfPackageName = pkg;
+        return pkg;
+    }
+
+    private static Cursor queryDirect(IContentProvider provider, Uri uri, String[] proj) throws RemoteException {
+        int sdk = Build.VERSION.SDK_INT;
+        String selfPkg = getSelfPackageName();
+        if (sdk >= 31 || (sdk == 30 && Build.VERSION.PREVIEW_SDK_INT > 0)) {
+            AttributionSource src = new AttributionSource.Builder(r0.a)
+                    .setPackageName(selfPkg)
+                    .build();
+            return provider.query(src, uri, proj, (Bundle) null, null);
+        } else if (sdk >= 30) {
+            return provider.query(selfPkg, null, uri, proj, (Bundle) null, null);
+        } else {
+            return provider.query(selfPkg, uri, proj, (Bundle) null, null);
+        }
+    }
+
+    private static boolean isFdPathAllowed(String rawPath, Uri uri, int userId, ModulePackageConfig cfg) {
+        if (TextUtils.isEmpty(rawPath)) {
+            return false;
+        }
+        String norm = normalizeStoragePath(rawPath, userId);
+        if (norm == null) {
+            return false;
+        }
+        String lower = norm.toLowerCase(Locale.ENGLISH);
+        // Paths outside emulated primary shared storage (e.g. app-private /data/user or external SD UUID)
+        // are not governed by emulated storage folder lists.
+        if (!lower.startsWith("/storage/emulated/")) {
+            return true;
+        }
+        // Allow MediaProvider thumbnail cache when opening thumbnail URIs
+        if (lower.contains("/.thumbnails/") && uri != null) {
+            String up = uri.getPath();
+            if (up != null && up.contains("/thumbnails")) {
+                return true;
+            }
+        }
+        return isNormalizedEmulatedPathAllowed(lower, userId, cfg);
+    }
+
+    private static boolean isNormalizedEmulatedPathAllowed(String lowerNormPath, int userId, ModulePackageConfig cfg) {
+        String userPrefix = "/storage/emulated/" + userId + "/";
+        if (!lowerNormPath.startsWith(userPrefix)) {
+            return false;
+        }
+        String rel = lowerNormPath.substring(userPrefix.length());
+        if (rel.isEmpty()) {
+            return false;
+        }
+
+        // 1. App's own sandbox target directory (cfg.e, e.g. Android/data/<pkg>/sdcard)
+        if (!TextUtils.isEmpty(cfg.e) && matchesFolderPrefix(rel, cfg.e)) {
+            return true;
+        }
+
+        // 2. App's own private external directories (Android/data|obb|media/<pkg>)
+        if (!TextUtils.isEmpty(cfg.a)) {
+            String pkgLower = cfg.a.toLowerCase(Locale.ENGLISH);
+            if (matchesFolderPrefix(rel, "android/data/" + pkgLower)
+                    || matchesFolderPrefix(rel, "android/obb/" + pkgLower)
+                    || matchesFolderPrefix(rel, "android/media/" + pkgLower)) {
+                return true;
+            }
+        }
+
+        // 3. Accessible folders (cfg.f)
+        if (cfg.f != null) {
+            for (int i = 0; i < cfg.f.size(); i++) {
+                Object o = cfg.f.get(i);
+                if (o instanceof String && matchesFolderPrefix(rel, (String) o)) {
+                    return true;
+                }
+            }
+        }
+
+        // 4. Cross-app mount dirs (cfg.g)
+        if (matchesPairSet(rel, cfg.g)) {
+            return true;
+        }
+
+        // 5. Export / observer folders (cfg.h)
+        if (matchesPairSet(rel, cfg.h)) {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static boolean matchesPairSet(String relLower, Set<?> pairSet) {
+        if (pairSet == null || pairSet.isEmpty()) {
+            return false;
+        }
+        for (Object item : pairSet) {
+            if (item instanceof Pair) {
+                Pair<?, ?> p = (Pair<?, ?>) item;
+                if (p.first instanceof String && matchesFolderPrefix(relLower, (String) p.first)) {
+                    return true;
+                }
+                if (p.second instanceof String && matchesFolderPrefix(relLower, (String) p.second)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean matchesFolderPrefix(String relLower, String folder) {
+        if (TextUtils.isEmpty(folder)) {
+            return false;
+        }
+        String f = folder.replace('\\', '/').toLowerCase(Locale.ENGLISH);
+        while (f.startsWith("/")) {
+            f = f.substring(1);
+        }
+        while (f.endsWith("/")) {
+            f = f.substring(0, f.length() - 1);
+        }
+        if (f.isEmpty()) {
+            return false;
+        }
+        return relLower.equals(f) || relLower.startsWith(f + "/");
+    }
+
+    private static boolean isContentValuesAllowedForMedia(
+            Uri uri, ContentValues cv, boolean isInsert, int userId, ModulePackageConfig cfg) {
+        if (cv == null) {
+            return !isInsert;
+        }
+        String dataPath = cv.getAsString("_data");
+        String relPath = cv.getAsString("relative_path");
+        if (!TextUtils.isEmpty(dataPath)) {
+            if (!isFdPathAllowed(dataPath, uri, userId, cfg)) {
+                return false;
+            }
+        }
+        if (!TextUtils.isEmpty(relPath)) {
+            String synth = "/storage/emulated/" + userId + "/" + relPath;
+            if (!isFdPathAllowed(synth, uri, userId, cfg)) {
+                return false;
+            }
+        }
+        if (isInsert && TextUtils.isEmpty(dataPath) && TextUtils.isEmpty(relPath)) {
+            // Unspecified insert target defaults to the collection's primary root folder
+            String defDir = defaultDirForMediaUri(uri);
+            if (defDir == null) {
+                return false;
+            }
+            return isNormalizedEmulatedPathAllowed(
+                    "/storage/emulated/" + userId + "/" + defDir + "/_", userId, cfg);
+        }
+        return true;
+    }
+
+    private static String defaultDirForMediaUri(Uri uri) {
+        if (uri == null) {
+            return null;
+        }
+        String p = uri.getPath();
+        if (p == null) {
+            return null;
+        }
+        String lp = p.toLowerCase(Locale.ENGLISH);
+        if (lp.contains("/images/")) {
+            return "pictures";
+        }
+        if (lp.contains("/video/")) {
+            return "movies";
+        }
+        if (lp.contains("/audio/")) {
+            return "music";
+        }
+        if (lp.contains("/downloads")) {
+            return "download";
+        }
+        return null;
+    }
+
+    private static boolean isDownloadHintAllowed(String hint, int userId, ModulePackageConfig cfg) {
+        try {
+            Uri parsed = Uri.parse(hint);
+            if (!"file".equalsIgnoreCase(parsed.getScheme())) {
+                return true;
+            }
+            String rawPath = parsed.getPath();
+            if (TextUtils.isEmpty(rawPath)) {
+                return true;
+            }
+            return isFdPathAllowed(rawPath, null, userId, cfg);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Normalize storage paths across FUSE/lowerfs/symlink/dual-app prefixes into
+     * canonical "/storage/emulated/<userId>/..." form with all ".." resolved.
+     */
+    static String normalizeStoragePath(String rawPath, int userId) {
+        if (TextUtils.isEmpty(rawPath)) {
+            return null;
+        }
+        String canon = canonicalizeLexicalPath(rawPath);
+        if (canon == null) {
+            return null;
+        }
+        String lower = canon.toLowerCase(Locale.ENGLISH);
+        String suffix = null;
+        if (lower.startsWith("/storage/self/primary/")) {
+            suffix = canon.substring("/storage/self/primary/".length());
+        } else if (lower.equals("/storage/self/primary")) {
+            suffix = "";
+        } else if (lower.startsWith("/sdcard/")) {
+            suffix = canon.substring("/sdcard/".length());
+        } else if (lower.equals("/sdcard")) {
+            suffix = "";
+        } else if (lower.startsWith("/data/media/")) {
+            suffix = stripLeadingUserSegment(canon.substring("/data/media/".length()));
+        } else if (lower.startsWith("/mnt/user/")
+                || lower.startsWith("/mnt/pass_through/")
+                || lower.startsWith("/mnt/androidwritable/")) {
+            int idx = lower.indexOf("/emulated/");
+            if (idx > 0) {
+                suffix = stripLeadingUserSegment(canon.substring(idx + "/emulated/".length()));
+            }
+        } else if (lower.startsWith("/mnt/runtime/")) {
+            int idx = lower.indexOf("/emulated/");
+            if (idx > 0) {
+                suffix = stripLeadingUserSegment(canon.substring(idx + "/emulated/".length()));
+            }
+        } else if (userId == 999 && lower.startsWith("/storage/emulated/0/")) {
+            // Dual-app / clone user 999: MediaProvider often reports host user 0 path prefix
+            suffix = canon.substring("/storage/emulated/0/".length());
+        }
+
+        if (suffix != null) {
+            return suffix.isEmpty()
+                    ? "/storage/emulated/" + userId
+                    : "/storage/emulated/" + userId + "/" + suffix;
+        }
+        return canon;
+    }
+
+    private static String stripLeadingUserSegment(String rest) {
+        int slash = rest.indexOf('/');
+        if (slash < 0) {
+            return TextUtils.isDigitsOnly(rest) ? "" : rest;
+        }
+        String first = rest.substring(0, slash);
+        return TextUtils.isDigitsOnly(first) ? rest.substring(slash + 1) : rest;
+    }
+
+    static String canonicalizeLexicalPath(String rawPath) {
+        String p = rawPath.replace('\\', '/');
+        String[] parts = p.split("/");
+        ArrayDeque<String> stack = new ArrayDeque<>();
+        for (String seg : parts) {
+            if (seg.isEmpty() || ".".equals(seg)) {
+                continue;
+            }
+            if ("..".equals(seg)) {
+                if (!stack.isEmpty()) {
+                    stack.removeLast();
+                }
+            } else {
+                stack.addLast(seg);
+            }
+        }
+        if (stack.isEmpty()) {
+            return "/";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String seg : stack) {
+            sb.append('/').append(seg);
+        }
+        return sb.toString();
+    }
+
+    private static void skipProviderCallerHeader(Parcel data) {
+        data.enforceInterface("android.content.IContentProvider");
+        int sdk = Build.VERSION.SDK_INT;
+        if (sdk >= 31 || (sdk == 30 && Build.VERSION.PREVIEW_SDK_INT > 0)) {
+            AttributionSource.CREATOR.createFromParcel(data);
+        } else if (sdk >= 30) {
+            data.readString();
+            data.readString();
+        } else {
+            data.readString();
+        }
+    }
+
+    private static h getHandler(ContentProviderNative nativeProxy) {
+        if (nativeProxy instanceof r) {
+            return ((r) nativeProxy).b;
+        }
+        if (nativeProxy instanceof q) {
+            return ((q) nativeProxy).b;
+        }
+        if (nativeProxy instanceof o) {
+            return ((o) nativeProxy).b;
+        }
+        return null;
+    }
+
+    private static IContentProvider getUnderlyingProvider(ContentProviderNative nativeProxy) {
+        if (nativeProxy instanceof r) {
+            return ((r) nativeProxy).a;
+        }
+        if (nativeProxy instanceof q) {
+            return ((q) nativeProxy).a;
+        }
+        if (nativeProxy instanceof o) {
+            return ((o) nativeProxy).a;
+        }
+        return null;
+    }
+
+    private static void resolveCpoFields() {
+        if (sCpoFieldsResolved) {
+            return;
+        }
+        try {
+            Field fVal = ContentProviderOperation.class.getDeclaredField("mValues");
+            fVal.setAccessible(true);
+            sCpoValuesField = fVal;
+        } catch (Throwable ignored) {
+        }
+        try {
+            Field fBack = ContentProviderOperation.class.getDeclaredField("mValuesBackReferences");
+            fBack.setAccessible(true);
+            sCpoValuesBackRefField = fBack;
+        } catch (Throwable ignored) {
+        }
+        sCpoFieldsResolved = true;
+    }
+
+    private static ContentValues getCpoValues(ContentProviderOperation op) {
+        try {
+            Field f = sCpoValuesField;
+            if (f == null) {
+                return null;
+            }
+            Object v = f.get(op);
+            if (v instanceof ContentValues) {
+                return (ContentValues) v;
+            }
+            // Android 11+ (API 30+): mValues is ArrayMap<String, Object>
+            if (v instanceof Map) {
+                Map<?, ?> map = (Map<?, ?>) v;
+                ContentValues cv = new ContentValues();
+                for (Map.Entry<?, ?> entry : map.entrySet()) {
+                    if (entry.getKey() instanceof String) {
+                        String key = (String) entry.getKey();
+                        Object val = entry.getValue();
+                        if (val instanceof String) {
+                            cv.put(key, (String) val);
+                        } else if (val instanceof Integer) {
+                            cv.put(key, (Integer) val);
+                        } else if (val instanceof Long) {
+                            cv.put(key, (Long) val);
+                        } else if (val == null) {
+                            cv.putNull(key);
+                        }
+                    }
+                }
+                return cv;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static boolean hasBackRefValues(ContentProviderOperation op) {
+        try {
+            Field fBack = sCpoValuesBackRefField;
+            if (fBack != null) {
+                Object v = fBack.get(op);
+                if (v instanceof ContentValues) {
+                    if (((ContentValues) v).size() > 0) {
+                        return true;
+                    }
+                } else if (v != null) {
+                    return true;
+                }
+            }
+            // Android 11+ (API 30+): BackReference objects live inside mValues ArrayMap
+            Field fVal = sCpoValuesField;
+            if (fVal != null) {
+                Object v = fVal.get(op);
+                if (v instanceof Map) {
+                    for (Object val : ((Map<?, ?>) v).values()) {
+                        if (val != null && val.getClass().getName().endsWith("BackReference")) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static void writeDeniedException(Parcel reply, String reason, Uri uri, int callingUid) {
+        Log.w(m0.b.a, "ProviderGuard: " + reason + " uri=" + uri + " uid=" + callingUid);
+        reply.writeException(new SecurityException("Storage Isolation: access denied outside allowed folders"));
+    }
+
+    private static void closeQuietly(Closeable c) {
+        if (c != null) {
+            try {
+                c.close();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 }
