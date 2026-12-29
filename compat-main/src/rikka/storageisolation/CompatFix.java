@@ -13,7 +13,10 @@ import android.content.AttributionSource;
 import android.content.ContentProviderNative;
 import android.content.ContentProviderOperation;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.IContentProvider;
+import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.net.Uri;
@@ -374,7 +377,83 @@ public final class CompatFix {
     }
 
     public static boolean isExternalVolume(String volume) {
-        return "external".equals(volume) || "external_primary".equals(volume);
+        return "external".equalsIgnoreCase(volume) || "external_primary".equalsIgnoreCase(volume);
+    }
+
+    /**
+     * Hooked into q0.h when an isolated app has zero accessible folders, replacing upstream's
+     * tautology "volume_name != 'external_primary' OR (volume_name = 'external_primary')"
+     * with an owner/sandbox-only predicate so metadata across /sdcard cannot leak.
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public static void appendNoFolderMediaFilter(
+            StringBuilder sb, ArrayList args, ModulePackageConfig cfg, int userId) {
+        if (sb == null || args == null) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            if (cfg != null && !TextUtils.isEmpty(cfg.a)) {
+                sb.append(" AND (owner_package_name = ?)");
+                args.add(cfg.a);
+                return;
+            }
+        } else if (cfg != null && !TextUtils.isEmpty(cfg.e)) {
+            String target = cfg.e.replace('\\', '/');
+            while (target.startsWith("/")) {
+                target = target.substring(1);
+            }
+            while (target.endsWith("/")) {
+                target = target.substring(0, target.length() - 1);
+            }
+            if (!target.isEmpty()) {
+                sb.append(" AND (_data LIKE ?)");
+                args.add("/storage/emulated/" + userId + "/" + target + "/%");
+                return;
+            }
+        }
+        sb.append(" AND (1 = 0)");
+    }
+
+    /**
+     * Hooked at entry of q0.g (insert/bulkInsert/update) to canonicalize _data and relative_path
+     * so ".." traversal, backslashes, or alternate primary storage aliases (/storage/self/primary,
+     * /data/media, /mnt/.../emulated) cannot bypass prefix checks.
+     */
+    public static void sanitizeMediaContentValues(ContentValues cv, int callingUid) {
+        if (cv == null) {
+            return;
+        }
+        int userId = callingUid / 100000;
+        String dataPath = cv.getAsString("_data");
+        if (!TextUtils.isEmpty(dataPath)) {
+            String dl = dataPath.toLowerCase(Locale.ENGLISH);
+            if (dataPath.indexOf("..") >= 0 || dataPath.indexOf('\\') >= 0
+                    || dl.startsWith("/storage/self/primary")
+                    || dl.startsWith("/sdcard")
+                    || dl.startsWith("/data/media/")
+                    || dl.startsWith("/mnt/")) {
+                String norm = normalizeStoragePath(dataPath, userId);
+                if (norm != null && !norm.equals(dataPath)) {
+                    cv.put("_data", norm);
+                }
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            String relPath = cv.getAsString("relative_path");
+            if (!TextUtils.isEmpty(relPath) && (relPath.indexOf("..") >= 0 || relPath.indexOf('\\') >= 0)) {
+                String canon = canonicalizeLexicalPath("/" + relPath);
+                if (canon == null || "/".equals(canon)) {
+                    // Traversal climbed to or above storage root -> force unmatchable path
+                    cv.put("relative_path", "__si_blocked__/");
+                } else {
+                    String cleaned = canon.substring(1);
+                    if (!cleaned.endsWith("/")) {
+                        cleaned = cleaned + "/";
+                    }
+                    cv.put("relative_path", cleaned);
+                }
+            }
+        }
     }
 
     // =========================================================================
@@ -441,20 +520,27 @@ public final class CompatFix {
         }
 
         int userId = callingUid / 100000;
+        int callingPid = Binder.getCallingPid();
         boolean isWrite = mode != null && (mode.indexOf('w') >= 0 || mode.indexOf('t') >= 0);
         boolean isTrunc = mode != null && mode.indexOf('t') >= 0;
 
         // Pre-open check: identify ownership and block destructive write/truncate before provider touches disk
         IContentProvider provider = getUnderlyingProvider(nativeProxy);
         PreCheckResult pre = preCheckMediaUri(provider, uri, userId, cfg);
+        boolean hasGrant = false;
         if (!pre.owned && isWrite) {
             if (pre.decided && !pre.allowed) {
-                writeDeniedException(reply, "openFile(" + mode + ") pre-check denied", uri, callingUid);
-                return true;
-            }
-            if (isTrunc && !pre.decided) {
-                writeDeniedException(reply, "openFile(" + mode + ") truncate pre-check uncertain", uri, callingUid);
-                return true;
+                hasGrant = hasDynamicUriGrant(uri, callingPid, callingUid, true);
+                if (!hasGrant) {
+                    writeDeniedException(reply, "openFile(" + mode + ") pre-check denied", uri, callingUid);
+                    return true;
+                }
+            } else if (isTrunc && !pre.decided) {
+                hasGrant = hasDynamicUriGrant(uri, callingPid, callingUid, true);
+                if (!hasGrant) {
+                    writeDeniedException(reply, "openFile(" + mode + ") truncate pre-check uncertain", uri, callingUid);
+                    return true;
+                }
             }
         }
 
@@ -492,7 +578,7 @@ public final class CompatFix {
                 return true;
             }
             int fd = pfd.getFd();
-            if (fd < 0 || pre.owned) {
+            if (fd < 0 || pre.owned || hasGrant) {
                 reply.setDataPosition(0);
                 return true;
             }
@@ -501,7 +587,8 @@ public final class CompatFix {
                 realPath = Os.readlink("/proc/self/fd/" + fd);
             } catch (Throwable ignored) {
             }
-            if (!isFdPathAllowed(realPath, uri, userId, cfg)) {
+            if (!isFdPathAllowed(realPath, uri, userId, cfg, false)
+                    && !hasDynamicUriGrant(uri, callingPid, callingUid, isWrite)) {
                 closeQuietly(afd != null ? afd : pfd);
                 afd = null;
                 pfd = null;
@@ -530,9 +617,14 @@ public final class CompatFix {
             skipProviderCallerHeader(data);
             data.readString(); // authority
             int count = data.readInt();
-            if (count <= 0 || count > 4096) {
+            if (count <= 0) {
                 data.setDataPosition(dataPos);
                 return false;
+            }
+            if (count > 4096) {
+                data.setDataPosition(dataPos);
+                writeDeniedException(reply, "applyBatch too many ops: " + count, null, callingUid);
+                return true;
             }
             ops = new ArrayList<>(count);
             for (int i = 0; i < count; i++) {
@@ -709,14 +801,14 @@ public final class CompatFix {
             int dataIdx = cursor.getColumnIndex("_data");
             String dataPath = (dataIdx >= 0) ? cursor.getString(dataIdx) : null;
             if (!TextUtils.isEmpty(dataPath)) {
-                return new PreCheckResult(false, true, isFdPathAllowed(dataPath, uri, userId, cfg));
+                return new PreCheckResult(false, true, isFdPathAllowed(dataPath, uri, userId, cfg, false));
             }
             if (Build.VERSION.SDK_INT >= 29) {
                 int relIdx = cursor.getColumnIndex("relative_path");
                 String relPath = (relIdx >= 0) ? cursor.getString(relIdx) : null;
                 if (!TextUtils.isEmpty(relPath)) {
                     String synth = "/storage/emulated/" + userId + "/" + relPath;
-                    return new PreCheckResult(false, true, isFdPathAllowed(synth, uri, userId, cfg));
+                    return new PreCheckResult(false, true, isFdPathAllowed(synth, uri, userId, cfg, false));
                 }
             }
             return new PreCheckResult(false, false, false);
@@ -765,7 +857,36 @@ public final class CompatFix {
         }
     }
 
-    private static boolean isFdPathAllowed(String rawPath, Uri uri, int userId, ModulePackageConfig cfg) {
+    /**
+     * Checks whether the caller holds an explicit dynamic URI permission grant
+     * (e.g. from System Gallery, Photo Picker, SAF, or Share Sheet), which does NOT
+     * trigger on static READ_EXTERNAL_STORAGE / READ_MEDIA_* manifest permissions.
+     */
+    private static boolean hasDynamicUriGrant(Uri uri, int callingPid, int callingUid, boolean isWrite) {
+        if (uri == null || callingUid <= 1000) {
+            return false;
+        }
+        long token = Binder.clearCallingIdentity();
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object app = at.getMethod("currentApplication").invoke(null);
+            if (!(app instanceof Context)) {
+                return false;
+            }
+            int modeFlag = isWrite
+                    ? Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    : Intent.FLAG_GRANT_READ_URI_PERMISSION;
+            return ((Context) app).checkUriPermission(uri, callingPid, callingUid, modeFlag)
+                    == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
+    }
+
+    private static boolean isFdPathAllowed(
+            String rawPath, Uri uri, int userId, ModulePackageConfig cfg, boolean isContentValues) {
         if (TextUtils.isEmpty(rawPath)) {
             return false;
         }
@@ -786,10 +907,11 @@ public final class CompatFix {
                 return true;
             }
         }
-        return isNormalizedEmulatedPathAllowed(lower, userId, cfg);
+        return isNormalizedEmulatedPathAllowed(lower, userId, cfg, isContentValues);
     }
 
-    private static boolean isNormalizedEmulatedPathAllowed(String lowerNormPath, int userId, ModulePackageConfig cfg) {
+    private static boolean isNormalizedEmulatedPathAllowed(
+            String lowerNormPath, int userId, ModulePackageConfig cfg, boolean isContentValues) {
         String userPrefix = "/storage/emulated/" + userId + "/";
         if (!lowerNormPath.startsWith(userPrefix)) {
             return false;
@@ -824,30 +946,31 @@ public final class CompatFix {
             }
         }
 
-        // 4. Cross-app mount dirs (cfg.g)
-        if (matchesPairSet(rel, cfg.g)) {
+        // 4. Cross-app mount dirs (cfg.g): on real host paths only pair.first (source) is permitted
+        if (matchesPairSet(rel, cfg.g, true, isContentValues)) {
             return true;
         }
 
-        // 5. Export / observer folders (cfg.h)
-        if (matchesPairSet(rel, cfg.h)) {
+        // 5. Export / observer folders (cfg.h): real host path is pair.second; pre-rewrite CV may use pair.first
+        if (matchesPairSet(rel, cfg.h, isContentValues, true)) {
             return true;
         }
 
         return false;
     }
 
-    private static boolean matchesPairSet(String relLower, Set<?> pairSet) {
+    private static boolean matchesPairSet(
+            String relLower, Set<?> pairSet, boolean checkFirst, boolean checkSecond) {
         if (pairSet == null || pairSet.isEmpty()) {
             return false;
         }
         for (Object item : pairSet) {
             if (item instanceof Pair) {
                 Pair<?, ?> p = (Pair<?, ?>) item;
-                if (p.first instanceof String && matchesFolderPrefix(relLower, (String) p.first)) {
+                if (checkFirst && p.first instanceof String && matchesFolderPrefix(relLower, (String) p.first)) {
                     return true;
                 }
-                if (p.second instanceof String && matchesFolderPrefix(relLower, (String) p.second)) {
+                if (checkSecond && p.second instanceof String && matchesFolderPrefix(relLower, (String) p.second)) {
                     return true;
                 }
             }
@@ -880,13 +1003,13 @@ public final class CompatFix {
         String dataPath = cv.getAsString("_data");
         String relPath = cv.getAsString("relative_path");
         if (!TextUtils.isEmpty(dataPath)) {
-            if (!isFdPathAllowed(dataPath, uri, userId, cfg)) {
+            if (!isFdPathAllowed(dataPath, uri, userId, cfg, true)) {
                 return false;
             }
         }
         if (!TextUtils.isEmpty(relPath)) {
             String synth = "/storage/emulated/" + userId + "/" + relPath;
-            if (!isFdPathAllowed(synth, uri, userId, cfg)) {
+            if (!isFdPathAllowed(synth, uri, userId, cfg, true)) {
                 return false;
             }
         }
@@ -897,7 +1020,7 @@ public final class CompatFix {
                 return false;
             }
             return isNormalizedEmulatedPathAllowed(
-                    "/storage/emulated/" + userId + "/" + defDir + "/_", userId, cfg);
+                    "/storage/emulated/" + userId + "/" + defDir + "/_", userId, cfg, true);
         }
         return true;
     }
@@ -936,7 +1059,7 @@ public final class CompatFix {
             if (TextUtils.isEmpty(rawPath)) {
                 return true;
             }
-            return isFdPathAllowed(rawPath, null, userId, cfg);
+            return isFdPathAllowed(rawPath, null, userId, cfg, true);
         } catch (Throwable ignored) {
             return false;
         }

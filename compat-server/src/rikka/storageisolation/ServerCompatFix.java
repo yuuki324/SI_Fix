@@ -163,7 +163,8 @@ public final class ServerCompatFix implements Runnable {
                 D.put(userKey, curDev != null ? curDev : "");
                 return;
             }
-            if ("*".equals(prevDev)) {
+            if ("*".equals(prevDev) || "**".equals(prevDev)) {
+                D.put(userKey, "**");
                 return;
             }
             D.put(userKey, "*");
@@ -179,20 +180,36 @@ public final class ServerCompatFix implements Runnable {
 
     @Override
     public void run() {
+        String prev = p;
+        Integer uk = Integer.valueOf(u);
+        for (;;) {
+            prev = once(prev);
+            synchronized (L) {
+                if ("**".equals(D.get(uk))) {
+                    D.put(uk, "*");
+                    continue;
+                }
+                D.put(uk, prev);
+                return;
+            }
+        }
+    }
+
+    private String once(String prevDev) {
         String fusePath = "/mnt/user/" + u + "/emulated/" + u;
-        String finalDev = p;
+        String finalDev = prevDev;
         try {
             File fuseDir = new File(fusePath);
             String newDev = sd(fusePath);
             for (int i = 0; i < 24; i++) {
-                if (newDev != null && !newDev.isEmpty() && !newDev.equals(p) && fuseDir.canRead()) {
+                if (newDev != null && !newDev.isEmpty() && !newDev.equals(prevDev) && fuseDir.canRead()) {
                     break;
                 }
                 Thread.sleep(250L);
                 newDev = sd(fusePath);
             }
             if (newDev == null || newDev.isEmpty() || !fuseDir.canRead()) {
-                return;
+                return finalDev;
             }
             finalDev = newDev;
 
@@ -206,7 +223,7 @@ public final class ServerCompatFix implements Runnable {
             }
             File[] procs = uids.isEmpty() ? null : new File("/proc").listFiles();
             if (procs == null) {
-                return;
+                return finalDev;
             }
             for (File f : procs) {
                 String name = f.getName();
@@ -261,11 +278,8 @@ public final class ServerCompatFix implements Runnable {
             }
         } catch (Throwable th) {
             Log.w("StorageRedirect", "remount", th);
-        } finally {
-            synchronized (L) {
-                D.put(Integer.valueOf(u), finalDev);
-            }
         }
+        return finalDev;
     }
 
     private static boolean nm(int pid, int userId, String fusePath, String newDev, h0 cfg) {

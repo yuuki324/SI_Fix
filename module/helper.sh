@@ -160,7 +160,8 @@ patch_so_file() {
   if [ "$RC" -eq 10 ]; then
     if [ -f "$BK" ]; then
       run_patcher "$MOD_ROOT/patcher.dex" patch-so "$ABI" "$BK" "$TMP_OUT"
-      if [ $? -eq 0 ]; then
+      BK_RC=$?
+      if [ "$BK_RC" -eq 0 ]; then
         if [ "$(file_sha256 "$TMP_OUT")" = "$(file_sha256 "$TARGET")" ]; then
           rm -f "$TMP_OUT"
           ui_print "- zygisk/$ABI.so: already up to date, skip"
@@ -177,6 +178,8 @@ patch_so_file() {
         return 0
       fi
       rm -f "$TMP_OUT"
+      ui_print "! zygisk/$ABI.so: failed to re-patch from backup (rc=$BK_RC)"
+      return $BK_RC
     fi
     ui_print "- zygisk/$ABI.so: already patched, skip"
     return 0
@@ -282,21 +285,25 @@ recover_stock_daemon_backup() {
     return 0
   fi
 
-  # 2. Check official Storage Isolation APK installed on this device
-  APK_PATH=$(pm path moe.shizuku.redirectstorage 2>/dev/null | head -n 1 | cut -d: -f2 | tr -d '\r')
-  if [ -n "$APK_PATH" ] && [ -f "$APK_PATH" ]; then
-    TMP_EXT="$TMP_WORK/stock_daemon.tmp"
-    rm -f "$TMP_EXT"
-    if unzip -p "$APK_PATH" assets/arm64-v8a/daemon > "$TMP_EXT" 2>/dev/null \
-       && [ "$(file_sha256 "$TMP_EXT")" = "$DAEMON_ORIG_SHA256" ]; then
-      mkdir -p "$(dirname "$BK")"
-      cp -f "$TMP_EXT" "$BK"
-      chmod 0600 "$BK"
-      rm -f "$TMP_EXT"
-      ui_print "- daemon-v355: recovered stock v355 binary from installed Manager APK"
-      return 0
-    fi
-    rm -f "$TMP_EXT"
+  # 2. Check official Storage Isolation APK(s) installed on this device (supports split APKs)
+  if command -v unzip >/dev/null 2>&1; then
+    for LINE in $(pm path moe.shizuku.redirectstorage 2>/dev/null | tr -d '\r'); do
+      APK_PATH=${LINE#package:}
+      if [ -n "$APK_PATH" ] && [ -f "$APK_PATH" ]; then
+        TMP_EXT="$TMP_WORK/stock_daemon.tmp"
+        rm -f "$TMP_EXT"
+        if unzip -p "$APK_PATH" assets/arm64-v8a/daemon > "$TMP_EXT" 2>/dev/null \
+           && [ "$(file_sha256 "$TMP_EXT")" = "$DAEMON_ORIG_SHA256" ]; then
+          mkdir -p "$(dirname "$BK")"
+          cp -f "$TMP_EXT" "$BK"
+          chmod 0600 "$BK"
+          rm -f "$TMP_EXT"
+          ui_print "- daemon-v355: recovered stock v355 binary from installed Manager APK"
+          return 0
+        fi
+        rm -f "$TMP_EXT"
+      fi
+    done
   fi
   return 1
 }

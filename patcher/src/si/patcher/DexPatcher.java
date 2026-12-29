@@ -26,6 +26,7 @@ import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction21c
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction21t;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction22c;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction22t;
+import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction22x;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction30t;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction35c;
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile;
@@ -112,7 +113,7 @@ final class DexPatcher {
     static int patchMainDex(File origFile, File compatDexFile, File outFile) throws Exception {
         byte[] origBytes = Main.readAllBytes(origFile);
         if (hasClass(origBytes, T_COMPAT)) {
-            return hasMethod(origBytes, T_COMPAT, "guardContentProviderTransact") ? 10 : 11;
+            return hasMethod(origBytes, T_COMPAT, "appendNoFolderMediaFilter") ? 10 : 11;
         }
         String sha = BinaryPatcher.sha256Hex(origBytes);
         if (!MAIN_DEX_ORIG_SHA256.equals(sha)) {
@@ -713,12 +714,63 @@ final class DexPatcher {
                 }
                 methods.add(replaceImpl(m, impl));
                 patched++;
+            } else if ("g".equals(m.getName())
+                    && m.getParameterTypes().size() == 7
+                    && "Landroid/content/ContentValues;".equals(m.getParameterTypes().get(6))
+                    && m.getImplementation() != null) {
+                MutableMethodImplementation impl = new MutableMethodImplementation(m.getImplementation());
+                int regs = impl.getRegisterCount(); // 32: p0=25..p2=27(uid)..p6=31(cv)
+                int regUid = regs - 5;
+                int regCv = regs - 1;
+                impl.addInstruction(0, new BuilderInstruction22x(Opcode.MOVE_OBJECT_FROM16, 0, regCv));
+                impl.addInstruction(1, new BuilderInstruction22x(Opcode.MOVE_FROM16, 1, regUid));
+                impl.addInstruction(2, new BuilderInstruction35c(
+                        Opcode.INVOKE_STATIC, 2, 0, 1, 0, 0, 0,
+                        mref(T_COMPAT, "sanitizeMediaContentValues", "V",
+                                "Landroid/content/ContentValues;", "I")));
+                methods.add(replaceImpl(m, impl));
+                patched++;
+            } else if ("h".equals(m.getName())
+                    && m.getParameterTypes().size() == 7
+                    && "Ljava/lang/StringBuilder;".equals(m.getParameterTypes().get(5))
+                    && m.getImplementation() != null) {
+                MutableMethodImplementation impl = new MutableMethodImplementation(m.getImplementation());
+                List<BuilderInstruction> insns = impl.getInstructions();
+                int ifLezIdx = -1;
+                for (int i = 0; i + 2 < insns.size(); i++) {
+                    if (isMethodCall(insns.get(i), "Ljava/util/ArrayList;", "size")
+                            && insns.get(i + 1).getOpcode() == Opcode.MOVE_RESULT
+                            && insns.get(i + 2).getOpcode() == Opcode.IF_LEZ) {
+                        ifLezIdx = i + 2;
+                        break;
+                    }
+                }
+                if (ifLezIdx < 0) {
+                    throw new IOException("q0.h: ArrayList.size() if-lez not found");
+                }
+                int emptyIdx = ((BuilderOffsetInstruction) insns.get(ifLezIdx)).getTarget().getLocation().getIndex();
+                int regs = impl.getRegisterCount(); // 23: p0=16(cfg), p2=18(userId); v2=sb, v3=args
+                int regCfg = regs - 7;
+                int regUserId = regs - 5;
+                int moved = insertBeforeMovingBranches(impl, emptyIdx, Arrays.<BuilderInstruction>asList(
+                        new BuilderInstruction22x(Opcode.MOVE_OBJECT_FROM16, 9, regCfg),
+                        new BuilderInstruction22x(Opcode.MOVE_FROM16, 10, regUserId),
+                        new BuilderInstruction35c(
+                                Opcode.INVOKE_STATIC, 4, 2, 3, 9, 10, 0,
+                                mref(T_COMPAT, "appendNoFolderMediaFilter", "V",
+                                        "Ljava/lang/StringBuilder;", "Ljava/util/ArrayList;",
+                                        "Lrikka/storageisolation/ModulePackageConfig;", "I"))));
+                if (moved < 1) {
+                    throw new IOException("q0.h: expected incoming if-lez branch to empty-folder target");
+                }
+                methods.add(replaceImpl(m, impl));
+                patched++;
             } else {
                 methods.add(m);
             }
         }
-        if (patched != 3) {
-            throw new IOException("q0 expected 3 patched methods (b, d, e), got " + patched);
+        if (patched != 5) {
+            throw new IOException("q0 expected 5 patched methods (b, d, e, g, h), got " + patched);
         }
         return replaceMethods(cd, methods);
     }
