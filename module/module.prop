@@ -3,4 +3,4 @@ name=SI_Fix (Storage Isolation v29.0.1 Compatibility Fix)
 version=v1.1.0
 versionCode=110
 author=SI_Fix Contributors
-description=Open-source (GPL-3.0) on-device compatibility & stability fix module for Storage Isolation Zygisk v29.0.1 & Core Service v355 (Android 13-17). Contains zero upstream binaries; automatically restores originals on uninstall.
+description=Compatibility and bug fix module for Storage Isolation v29.0.1.
