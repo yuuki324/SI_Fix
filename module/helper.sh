@@ -61,12 +61,12 @@ run_patcher() {
       ANDROID_DATA="$ART_DATA" "$VM" -Xnoimage-dex2oat -Xmx128m -cp "$DEX_PATH" si.patcher.Main "$@"
       RC=$?
       case "$RC" in
-        0|10|2|3) return $RC ;;
+        0|10|11|2|3) return $RC ;;
       esac
       ANDROID_DATA="$ART_DATA" "$VM" -Xmx128m -cp "$DEX_PATH" si.patcher.Main "$@"
       RC=$?
       case "$RC" in
-        0|10|2|3) return $RC ;;
+        0|10|11|2|3) return $RC ;;
       esac
     fi
   done
@@ -76,7 +76,7 @@ run_patcher() {
       ANDROID_DATA="$ART_DATA" CLASSPATH="$DEX_PATH" "$AP" /system/bin si.patcher.Main "$@"
       RC=$?
       case "$RC" in
-        0|10|2|3) return $RC ;;
+        0|10|11|2|3) return $RC ;;
       esac
     fi
   done
@@ -207,10 +207,11 @@ patch_main_dex_file() {
   rm -f "$TMP_OUT"
   run_patcher "$MOD_ROOT/patcher.dex" patch-main-dex "$TARGET" "$MOD_ROOT/compat_main.dex" "$TMP_OUT"
   RC=$?
-  if [ "$RC" -eq 10 ]; then
+  if [ "$RC" -eq 10 ] || [ "$RC" -eq 11 ]; then
     if [ -f "$BK" ]; then
       run_patcher "$MOD_ROOT/patcher.dex" patch-main-dex "$BK" "$MOD_ROOT/compat_main.dex" "$TMP_OUT"
-      if [ $? -eq 0 ]; then
+      BK_RC=$?
+      if [ "$BK_RC" -eq 0 ]; then
         if [ "$(file_sha256 "$TMP_OUT")" = "$(file_sha256 "$TARGET")" ]; then
           rm -f "$TMP_OUT"
           ui_print "- main.dex: already up to date, skip"
@@ -227,6 +228,13 @@ patch_main_dex_file() {
         return 0
       fi
       rm -f "$TMP_OUT"
+      ui_print "! main.dex: failed to re-patch from backup (rc=$BK_RC)"
+      return $BK_RC
+    fi
+    if [ "$RC" -eq 11 ]; then
+      ui_print "! main.dex: older patch detected without original backup."
+      ui_print "! Reinstall official Zygisk v29.0.1 module first, then re-flash SI_Fix."
+      return 2
     fi
     ui_print "- main.dex: already patched, skip"
     return 0
@@ -259,6 +267,40 @@ cache_patched_daemon() {
   chmod 0600 "$MOD_ROOT/cache/daemon-v355.sha256"
 }
 
+# Recover stock v355 daemon into backup if missing (SHA-256 verified against official v355)
+recover_stock_daemon_backup() {
+  BK="$1"
+  [ -f "$BK" ] && [ "$(file_sha256 "$BK")" = "$DAEMON_ORIG_SHA256" ] && return 0
+
+  # 1. Check backup left by a previous direct-patched zygisk-storage-isolation module
+  LEGACY_BK="$SI_MOD/backup/daemon-v355.orig"
+  if [ -f "$LEGACY_BK" ] && [ "$(file_sha256 "$LEGACY_BK")" = "$DAEMON_ORIG_SHA256" ]; then
+    mkdir -p "$(dirname "$BK")"
+    cp -f "$LEGACY_BK" "$BK"
+    chmod 0600 "$BK"
+    ui_print "- daemon-v355: recovered original backup from $SI_MOD/backup"
+    return 0
+  fi
+
+  # 2. Check official Storage Isolation APK installed on this device
+  APK_PATH=$(pm path moe.shizuku.redirectstorage 2>/dev/null | head -n 1 | cut -d: -f2 | tr -d '\r')
+  if [ -n "$APK_PATH" ] && [ -f "$APK_PATH" ]; then
+    TMP_EXT="$TMP_WORK/stock_daemon.tmp"
+    rm -f "$TMP_EXT"
+    if unzip -p "$APK_PATH" assets/arm64-v8a/daemon > "$TMP_EXT" 2>/dev/null \
+       && [ "$(file_sha256 "$TMP_EXT")" = "$DAEMON_ORIG_SHA256" ]; then
+      mkdir -p "$(dirname "$BK")"
+      cp -f "$TMP_EXT" "$BK"
+      chmod 0600 "$BK"
+      rm -f "$TMP_EXT"
+      ui_print "- daemon-v355: recovered stock v355 binary from installed Manager APK"
+      return 0
+    fi
+    rm -f "$TMP_EXT"
+  fi
+  return 1
+}
+
 patch_daemon_file() {
   MOD_ROOT="$1"
   TARGET="$SI_CFG/bin/daemon-v355"
@@ -268,10 +310,12 @@ patch_daemon_file() {
   rm -f "$TMP_OUT"
   run_patcher "$MOD_ROOT/patcher.dex" patch-daemon "$TARGET" "$MOD_ROOT/compat_server.dex" "$TMP_OUT"
   RC=$?
-  if [ "$RC" -eq 10 ]; then
+  if [ "$RC" -eq 10 ] || [ "$RC" -eq 11 ]; then
+    recover_stock_daemon_backup "$BK" || true
     if [ -f "$BK" ]; then
       run_patcher "$MOD_ROOT/patcher.dex" patch-daemon "$BK" "$MOD_ROOT/compat_server.dex" "$TMP_OUT"
-      if [ $? -eq 0 ]; then
+      BK_RC=$?
+      if [ "$BK_RC" -eq 0 ]; then
         if [ "$(file_sha256 "$TMP_OUT")" = "$(file_sha256 "$TARGET")" ]; then
           cache_patched_daemon "$TARGET" "$MOD_ROOT"
           rm -f "$TMP_OUT"
@@ -290,6 +334,13 @@ patch_daemon_file() {
         return 0
       fi
       rm -f "$TMP_OUT"
+      ui_print "! daemon-v355: failed to re-patch from backup (rc=$BK_RC)"
+      return $BK_RC
+    fi
+    if [ "$RC" -eq 11 ]; then
+      ui_print "! daemon-v355: older patch detected without original backup."
+      ui_print "! Please reinstall core service v355 in Storage Isolation Manager, then re-flash SI_Fix."
+      return 2
     fi
     cache_patched_daemon "$TARGET" "$MOD_ROOT"
     ui_print "- daemon-v355: already patched, skip"

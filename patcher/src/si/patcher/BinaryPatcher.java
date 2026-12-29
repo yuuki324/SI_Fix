@@ -125,7 +125,7 @@ final class BinaryPatcher {
             if (curDexLen > 0 && curDexLen <= DAEMON_DEX_MAX_LEN) {
                 byte[] curDex = xorDex(Arrays.copyOfRange(data, DAEMON_DEX_OFFSET, DAEMON_DEX_OFFSET + curDexLen));
                 if (DexPatcher.hasClass(curDex, "Lrikka/storageisolation/ServerCompatFix;")) {
-                    return 10; // Already patched
+                    return DexPatcher.hasMethod(curDex, "Lrikka/storageisolation/ServerCompatFix;", "onMediaProviderStarted") ? 10 : 11;
                 }
             }
         }

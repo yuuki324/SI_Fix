@@ -91,10 +91,28 @@ final class DexPatcher {
         return false;
     }
 
+    static boolean hasMethod(byte[] dexBytes, String typeDesc, String methodName) {
+        try {
+            DexBackedDexFile dex = new DexBackedDexFile(DEX_OPCODES, dexBytes);
+            for (ClassDef cd : dex.getClasses()) {
+                if (typeDesc.equals(cd.getType())) {
+                    for (Method m : cd.getMethods()) {
+                        if (methodName.equals(m.getName())) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
     static int patchMainDex(File origFile, File compatDexFile, File outFile) throws Exception {
         byte[] origBytes = Main.readAllBytes(origFile);
         if (hasClass(origBytes, T_COMPAT)) {
-            return 10; // Already patched
+            return hasMethod(origBytes, T_COMPAT, "guardContentProviderTransact") ? 10 : 11;
         }
         String sha = BinaryPatcher.sha256Hex(origBytes);
         if (!MAIN_DEX_ORIG_SHA256.equals(sha)) {
