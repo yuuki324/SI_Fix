@@ -1,6 +1,6 @@
 id=si-v29-compat-fix
 name=SI_Fix (Storage Isolation v29.0.1 Compatibility Fix)
-version=v1.1.0
-versionCode=110
+version=v1.0.0
+versionCode=100
 author=SI_Fix Contributors
 description=Compatibility and bug fix module for Storage Isolation v29.0.1.
