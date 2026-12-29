@@ -1,0 +1,12 @@
+build/
+dist/
+out/
+.cache/
+*.zip
+*.zip.sha256
+*.class
+*.dex
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
