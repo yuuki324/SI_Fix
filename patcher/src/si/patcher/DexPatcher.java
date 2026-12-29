@@ -66,7 +66,7 @@ import java.util.List;
  * instruction edits directly to the user's installed DEX files.
  */
 final class DexPatcher {
-    private static final Opcodes API_26 = Opcodes.forApi(26);
+    private static final Opcodes DEX_OPCODES = Opcodes.forApi(21);
     private static final String MAIN_DEX_ORIG_SHA256 =
             "a407674bba778267bac3d50bbdf528fa72fc219f46ef0463ad91bc58a56e82b9";
     private static final String SERVER_DEX_ORIG_SHA256 =
@@ -80,7 +80,7 @@ final class DexPatcher {
 
     static boolean hasClass(byte[] dexBytes, String typeDesc) {
         try {
-            DexBackedDexFile dex = new DexBackedDexFile(API_26, dexBytes);
+            DexBackedDexFile dex = new DexBackedDexFile(DEX_OPCODES, dexBytes);
             for (ClassDef cd : dex.getClasses()) {
                 if (typeDesc.equals(cd.getType())) {
                     return true;
@@ -102,8 +102,8 @@ final class DexPatcher {
             return 2;
         }
 
-        DexBackedDexFile origDex = new DexBackedDexFile(API_26, origBytes);
-        DexBackedDexFile compatDex = new DexBackedDexFile(API_26, Main.readAllBytes(compatDexFile));
+        DexBackedDexFile origDex = new DexBackedDexFile(DEX_OPCODES, origBytes);
+        DexBackedDexFile compatDex = new DexBackedDexFile(DEX_OPCODES, Main.readAllBytes(compatDexFile));
 
         int[] hitCounts = new int[8]; // Track all 8 patched classes
         List<ClassDef> outClasses = new ArrayList<>();
@@ -156,8 +156,8 @@ final class DexPatcher {
             return null;
         }
 
-        DexBackedDexFile origDex = new DexBackedDexFile(API_26, origBytes);
-        DexBackedDexFile compatDex = new DexBackedDexFile(API_26, Main.readAllBytes(compatServerDexFile));
+        DexBackedDexFile origDex = new DexBackedDexFile(DEX_OPCODES, origBytes);
+        DexBackedDexFile compatDex = new DexBackedDexFile(DEX_OPCODES, Main.readAllBytes(compatServerDexFile));
 
         int[] hitCounts = new int[4];
         List<ClassDef> outClasses = new ArrayList<>();
@@ -1170,7 +1170,7 @@ final class DexPatcher {
     }
 
     private static byte[] writeDexToBytes(List<ClassDef> classes) throws IOException {
-        DexFile dexFile = new ImmutableDexFile(API_26, classes);
+        DexFile dexFile = new ImmutableDexFile(DEX_OPCODES, classes);
         MemoryDataStore store = new MemoryDataStore();
         DexPool.writeTo(store, dexFile);
         return Arrays.copyOf(store.getBuffer(), store.getSize());

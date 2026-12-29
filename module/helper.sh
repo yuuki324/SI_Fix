@@ -1,5 +1,6 @@
 # Shared helper for SI_Fix (si-v29-compat-fix)
 SI_MOD="/data/adb/modules/zygisk-storage-isolation"
+SI_MOD_UPD="/data/adb/modules_update/zygisk-storage-isolation"
 SI_CFG="/data/adb/storage-isolation"
 DAEMON_ORIG_SHA256="ce07241dfd81e4e3617256574af65117c44d7966d24892623176397e2b9db206"
 
@@ -14,28 +15,76 @@ detect_arch() {
   fi
 }
 
+# Ensure ART runtime environment variables are populated even under minimal
+# KernelSU / APatch / recovery shells where init.environ.rc was not inherited.
+ensure_art_env() {
+  [ -n "$_ART_ENV_READY" ] && return 0
+  _ART_ENV_READY=1
+  if [ -r "/init.environ.rc" ]; then
+    while IFS= read -r LINE; do
+      LINE=$(printf '%s' "$LINE" | tr -d '\r')
+      case "$LINE" in
+        "    export "*|"	export "*|"export "*)
+          TRIM=${LINE#*export }
+          KEY=${TRIM%% *}
+          VAL=${TRIM#* }
+          case "$KEY" in
+            BOOTCLASSPATH)        [ -z "$BOOTCLASSPATH" ] && export BOOTCLASSPATH="$VAL" ;;
+            DEX2OATBOOTCLASSPATH) [ -z "$DEX2OATBOOTCLASSPATH" ] && export DEX2OATBOOTCLASSPATH="$VAL" ;;
+            ANDROID_ROOT)         [ -z "$ANDROID_ROOT" ] && export ANDROID_ROOT="$VAL" ;;
+            ANDROID_ART_ROOT)     [ -z "$ANDROID_ART_ROOT" ] && export ANDROID_ART_ROOT="$VAL" ;;
+            ANDROID_RUNTIME_ROOT) [ -z "$ANDROID_RUNTIME_ROOT" ] && export ANDROID_RUNTIME_ROOT="$VAL" ;;
+            ANDROID_I18N_ROOT)    [ -z "$ANDROID_I18N_ROOT" ] && export ANDROID_I18N_ROOT="$VAL" ;;
+            ANDROID_TZDATA_ROOT)  [ -z "$ANDROID_TZDATA_ROOT" ] && export ANDROID_TZDATA_ROOT="$VAL" ;;
+          esac
+          ;;
+      esac
+    done < /init.environ.rc
+  fi
+  [ -z "$ANDROID_ROOT" ] && export ANDROID_ROOT="/system"
+  [ -z "$ANDROID_ART_ROOT" ] && [ -d "/apex/com.android.art" ] && export ANDROID_ART_ROOT="/apex/com.android.art"
+  [ -z "$ANDROID_RUNTIME_ROOT" ] && [ -d "/apex/com.android.runtime" ] && export ANDROID_RUNTIME_ROOT="/apex/com.android.runtime"
+  [ -z "$ANDROID_I18N_ROOT" ] && [ -d "/apex/com.android.i18n" ] && export ANDROID_I18N_ROOT="/apex/com.android.i18n"
+  [ -z "$ANDROID_TZDATA_ROOT" ] && [ -d "/apex/com.android.tzdata" ] && export ANDROID_TZDATA_ROOT="/apex/com.android.tzdata"
+}
+
 run_patcher() {
   DEX_PATH="$1"
   shift
   ART_DATA="$TMP_WORK/art"
-  mkdir -p "$ART_DATA/dalvik-cache"
+  mkdir -p "$ART_DATA/dalvik-cache/arm64" "$ART_DATA/dalvik-cache/arm" "$ART_DATA/dalvik-cache/x86_64" "$ART_DATA/dalvik-cache/x86"
   chmod 0444 "$DEX_PATH"
-  [ -z "$ANDROID_ROOT" ] && export ANDROID_ROOT="/system"
-  [ -z "$ANDROID_ART_ROOT" ] && [ -d "/apex/com.android.art" ] && export ANDROID_ART_ROOT="/apex/com.android.art"
+  ensure_art_env
 
-  for VM in /apex/com.android.art/bin/dalvikvm /system/bin/dalvikvm /system/bin/dalvikvm64 /system/bin/dalvikvm32; do
+  for VM in /apex/com.android.art/bin/dalvikvm /apex/com.android.runtime/bin/dalvikvm /system/bin/dalvikvm /system/bin/dalvikvm64 /system/bin/dalvikvm32; do
     if [ -x "$VM" ]; then
-      ANDROID_DATA="$ART_DATA" "$VM" -cp "$DEX_PATH" si.patcher.Main "$@"
+      ANDROID_DATA="$ART_DATA" "$VM" -Xnoimage-dex2oat -Xmx128m -cp "$DEX_PATH" si.patcher.Main "$@"
       RC=$?
-      [ "$RC" -eq 0 ] || [ "$RC" -eq 10 ] || [ "$RC" -eq 2 ] && return $RC
+      case "$RC" in
+        0|10|2|3) return $RC ;;
+      esac
+      ANDROID_DATA="$ART_DATA" "$VM" -Xmx128m -cp "$DEX_PATH" si.patcher.Main "$@"
+      RC=$?
+      case "$RC" in
+        0|10|2|3) return $RC ;;
+      esac
     fi
   done
 
-  if [ -x "/system/bin/app_process" ]; then
-    ANDROID_DATA="$ART_DATA" CLASSPATH="$DEX_PATH" /system/bin/app_process /system/bin si.patcher.Main "$@"
-    return $?
-  fi
+  for AP in /system/bin/app_process64 /system/bin/app_process32 /system/bin/app_process; do
+    if [ -x "$AP" ]; then
+      ANDROID_DATA="$ART_DATA" CLASSPATH="$DEX_PATH" "$AP" /system/bin si.patcher.Main "$@"
+      RC=$?
+      case "$RC" in
+        0|10|2|3) return $RC ;;
+      esac
+    fi
+  done
   return 127
+}
+
+file_sha256() {
+  sha256sum "$1" 2>/dev/null | cut -d' ' -f1
 }
 
 # Atomically replace target file preserving owner (0:0), mode, and SELinux context
@@ -104,14 +153,34 @@ patch_so_file() {
   MOD_ROOT="$3"
   [ -f "$TARGET" ] || return 0
   TMP_OUT="$TMP_WORK/$ABI.so.tmp"
+  BK="$MOD_ROOT/backup/zygisk/$ABI.so"
   rm -f "$TMP_OUT"
   run_patcher "$MOD_ROOT/patcher.dex" patch-so "$ABI" "$TARGET" "$TMP_OUT"
   RC=$?
   if [ "$RC" -eq 10 ]; then
+    if [ -f "$BK" ]; then
+      run_patcher "$MOD_ROOT/patcher.dex" patch-so "$ABI" "$BK" "$TMP_OUT"
+      if [ $? -eq 0 ]; then
+        if [ "$(file_sha256 "$TMP_OUT")" = "$(file_sha256 "$TARGET")" ]; then
+          rm -f "$TMP_OUT"
+          ui_print "- zygisk/$ABI.so: already up to date, skip"
+          return 0
+        fi
+        if ! atomic_replace "$TMP_OUT" "$TARGET" 0644; then
+          rm -f "$TMP_OUT"
+          ui_print "! zygisk/$ABI.so: atomic replace failed"
+          return 1
+        fi
+        rm -f "$TMP_OUT"
+        record_touched "$BK" "$TARGET" 0644
+        ui_print "- zygisk/$ABI.so: updated from backup & verified"
+        return 0
+      fi
+      rm -f "$TMP_OUT"
+    fi
     ui_print "- zygisk/$ABI.so: already patched, skip"
     return 0
   elif [ "$RC" -eq 0 ]; then
-    BK="$MOD_ROOT/backup/zygisk/$ABI.so"
     backup_once "$TARGET" "$BK"
     if ! atomic_replace "$TMP_OUT" "$TARGET" 0644; then
       rm -f "$TMP_OUT"
@@ -134,14 +203,34 @@ patch_main_dex_file() {
   MOD_ROOT="$2"
   [ -f "$TARGET" ] || return 1
   TMP_OUT="$TMP_WORK/main.dex.tmp"
+  BK="$MOD_ROOT/backup/main.dex"
   rm -f "$TMP_OUT"
   run_patcher "$MOD_ROOT/patcher.dex" patch-main-dex "$TARGET" "$MOD_ROOT/compat_main.dex" "$TMP_OUT"
   RC=$?
   if [ "$RC" -eq 10 ]; then
+    if [ -f "$BK" ]; then
+      run_patcher "$MOD_ROOT/patcher.dex" patch-main-dex "$BK" "$MOD_ROOT/compat_main.dex" "$TMP_OUT"
+      if [ $? -eq 0 ]; then
+        if [ "$(file_sha256 "$TMP_OUT")" = "$(file_sha256 "$TARGET")" ]; then
+          rm -f "$TMP_OUT"
+          ui_print "- main.dex: already up to date, skip"
+          return 0
+        fi
+        if ! atomic_replace "$TMP_OUT" "$TARGET" 0644; then
+          rm -f "$TMP_OUT"
+          ui_print "! main.dex: atomic replace failed"
+          return 1
+        fi
+        rm -f "$TMP_OUT"
+        record_touched "$BK" "$TARGET" 0644
+        ui_print "- main.dex: updated from backup & verified"
+        return 0
+      fi
+      rm -f "$TMP_OUT"
+    fi
     ui_print "- main.dex: already patched, skip"
     return 0
   elif [ "$RC" -eq 0 ]; then
-    BK="$MOD_ROOT/backup/main.dex"
     backup_once "$TARGET" "$BK"
     if ! atomic_replace "$TMP_OUT" "$TARGET" 0644; then
       rm -f "$TMP_OUT"
@@ -166,7 +255,7 @@ cache_patched_daemon() {
   chmod 0700 "$MOD_ROOT/cache"
   cp -f "$SRC_DAEMON" "$MOD_ROOT/cache/daemon-v355"
   chmod 0700 "$MOD_ROOT/cache/daemon-v355"
-  sha256sum "$MOD_ROOT/cache/daemon-v355" 2>/dev/null | cut -d' ' -f1 > "$MOD_ROOT/cache/daemon-v355.sha256"
+  file_sha256 "$MOD_ROOT/cache/daemon-v355" > "$MOD_ROOT/cache/daemon-v355.sha256"
   chmod 0600 "$MOD_ROOT/cache/daemon-v355.sha256"
 }
 
@@ -175,15 +264,37 @@ patch_daemon_file() {
   TARGET="$SI_CFG/bin/daemon-v355"
   [ -f "$TARGET" ] || return 0
   TMP_OUT="$TMP_WORK/daemon.tmp"
+  BK="$MOD_ROOT/backup/daemon-v355.orig"
   rm -f "$TMP_OUT"
   run_patcher "$MOD_ROOT/patcher.dex" patch-daemon "$TARGET" "$MOD_ROOT/compat_server.dex" "$TMP_OUT"
   RC=$?
   if [ "$RC" -eq 10 ]; then
+    if [ -f "$BK" ]; then
+      run_patcher "$MOD_ROOT/patcher.dex" patch-daemon "$BK" "$MOD_ROOT/compat_server.dex" "$TMP_OUT"
+      if [ $? -eq 0 ]; then
+        if [ "$(file_sha256 "$TMP_OUT")" = "$(file_sha256 "$TARGET")" ]; then
+          cache_patched_daemon "$TARGET" "$MOD_ROOT"
+          rm -f "$TMP_OUT"
+          ui_print "- daemon-v355: already up to date, skip"
+          return 0
+        fi
+        cache_patched_daemon "$TMP_OUT" "$MOD_ROOT"
+        if ! atomic_replace "$TMP_OUT" "$TARGET" 0700; then
+          rm -f "$TMP_OUT"
+          ui_print "! daemon-v355: atomic replace failed"
+          return 1
+        fi
+        rm -f "$TMP_OUT"
+        record_touched "$BK" "$TARGET" 0700
+        ui_print "- daemon-v355: updated from backup & verified"
+        return 0
+      fi
+      rm -f "$TMP_OUT"
+    fi
     cache_patched_daemon "$TARGET" "$MOD_ROOT"
     ui_print "- daemon-v355: already patched, skip"
     return 0
   elif [ "$RC" -eq 0 ]; then
-    BK="$MOD_ROOT/backup/daemon-v355.orig"
     backup_once "$TARGET" "$BK"
     cache_patched_daemon "$TMP_OUT" "$MOD_ROOT"
     if ! atomic_replace "$TMP_OUT" "$TARGET" 0700; then

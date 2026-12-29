@@ -193,7 +193,7 @@ def build_compat_main(java: str, javac: str, android_jar: str, d8_jar: str, dexd
 
     run([javac, "-encoding", "UTF-8", "--release", "11", "-cp", android_jar, "-d", cls_dir] + srcs)
     compat_classes = sorted(glob.glob(os.path.join(cls_dir, "rikka", "storageisolation", "CompatFix*.class")))
-    run([java, "-cp", d8_jar, "com.android.tools.r8.D8", "--release", "--min-api", "26",
+    run([java, "-cp", d8_jar, "com.android.tools.r8.D8", "--release", "--min-api", "21",
          "--lib", android_jar, "--output", dex_dir] + compat_classes)
     out_dex = os.path.join(dex_dir, "classes.dex")
     verify_dex(dexdump, out_dex)
@@ -242,7 +242,7 @@ def build_compat_server(java: str, javac: str, android_jar: str, d8_jar: str, de
 
     run([javac, "-encoding", "UTF-8", "--release", "11", "-cp", android_jar, "-d", cls_dir] + srcs)
     compat_classes = sorted(glob.glob(os.path.join(cls_dir, "rikka", "storageisolation", "ServerCompatFix*.class")))
-    run([java, "-cp", d8_jar, "com.android.tools.r8.D8", "--release", "--min-api", "26",
+    run([java, "-cp", d8_jar, "com.android.tools.r8.D8", "--release", "--min-api", "21",
          "--lib", android_jar, "--output", dex_dir] + compat_classes)
     out_dex = os.path.join(dex_dir, "classes.dex")
     verify_dex(dexdump, out_dex)

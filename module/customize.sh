@@ -1,9 +1,19 @@
 SKIPUNZIP=0
-TMP_WORK="$TMPDIR/si_fix_work"
+if [ -n "$TMPDIR" ] && [ -d "$TMPDIR" ] && [ -w "$TMPDIR" ]; then
+  TMP_WORK="$TMPDIR/si_fix_work_$$"
+else
+  TMP_WORK="$MODPATH/.si_fix_work_$$"
+fi
 mkdir -p "$TMP_WORK"
 
 . "$MODPATH/helper.sh"
 detect_arch
+
+# Abort cleanly if Storage Isolation itself has an unapplied pending update
+if [ -d "$SI_MOD_UPD" ]; then
+  rm -rf "$TMP_WORK"
+  abort "! Pending update for Storage Isolation detected. Please reboot once first, then flash SI_Fix."
+fi
 
 # Preserve existing backups across upgrades
 OLD_MOD="/data/adb/modules/si-v29-compat-fix"
@@ -19,8 +29,8 @@ if [ ! -d "$SI_MOD" ] || [ ! -f "$SI_MOD/module.prop" ]; then
   abort "! Storage Isolation Zygisk module ($SI_MOD) not found. Install official v29.0.1 first."
 fi
 
-SI_VER=$(grep '^version=' "$SI_MOD/module.prop" | head -n 1 | cut -d= -f2)
-SI_CODE=$(grep '^versionCode=' "$SI_MOD/module.prop" | head -n 1 | cut -d= -f2)
+SI_VER=$(grep '^version=' "$SI_MOD/module.prop" | head -n 1 | cut -d= -f2 | tr -d '\r')
+SI_CODE=$(grep '^versionCode=' "$SI_MOD/module.prop" | head -n 1 | cut -d= -f2 | tr -d '\r')
 ui_print "- Detected Storage Isolation module: $SI_VER (versionCode=$SI_CODE)"
 if [ "$SI_CODE" != "89" ]; then
   rm -rf "$TMP_WORK"
@@ -56,7 +66,7 @@ fi
 
 # 4. Patch arm64 daemon-v355 (mount isolation + embedded server fixes)
 if [ "$ARCH" = "arm64" ] && [ -f "$SI_CFG/.server_version" ]; then
-  SRV_VER=$(cat "$SI_CFG/.server_version")
+  SRV_VER=$(tr -d '\r\n' < "$SI_CFG/.server_version")
   ui_print "- Detected Storage Isolation core service: v$SRV_VER"
   if [ "$SRV_VER" = "355" ] && [ -f "$SI_CFG/bin/daemon-v355" ]; then
     patch_daemon_file "$MODPATH" || rollback_and_abort "! Failed to patch daemon-v355"

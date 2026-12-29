@@ -12,7 +12,7 @@ case "$(uname -m)" in
 esac
 
 if [ -f "$MODDIR/cache/daemon-v355" ] && [ -f "$MODDIR/cache/daemon-v355.sha256" ] \
-    && [ -f "$SI_CFG/.server_version" ] && [ "$(cat "$SI_CFG/.server_version")" = "355" ]; then
+    && [ -f "$SI_CFG/.server_version" ] && [ "$(tr -d '\r\n' < "$SI_CFG/.server_version")" = "355" ]; then
   TARGET="$SI_CFG/bin/daemon-v355"
   if [ -f "$TARGET" ]; then
     CUR_SHA=$(sha256sum "$TARGET" 2>/dev/null | cut -d' ' -f1)

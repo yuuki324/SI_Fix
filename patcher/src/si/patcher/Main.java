@@ -22,7 +22,7 @@ import java.io.IOException;
  *   0  - Patched and verified successfully
  *   10 - Target file already patched (idempotent skip)
  *   2  - Input version / SHA-256 mismatch (unsupported or modified binary)
- *   1  - I/O or internal error
+ *   3  - I/O or internal patcher error
  */
 public final class Main {
     private static final int MAX_FILE_SIZE = 64 * 1024 * 1024;
@@ -31,7 +31,7 @@ public final class Main {
         try {
             if (args.length < 1) {
                 usage();
-                System.exit(1);
+                System.exit(3);
             }
             String cmd = args[0];
             int rc;
@@ -43,13 +43,13 @@ public final class Main {
                 rc = BinaryPatcher.patchDaemon(new File(args[1]), new File(args[2]), new File(args[3]));
             } else {
                 usage();
-                rc = 1;
+                rc = 3;
             }
             System.exit(rc);
         } catch (Throwable t) {
             System.err.println("ERROR: " + t.getMessage());
             t.printStackTrace(System.err);
-            System.exit(1);
+            System.exit(3);
         }
     }
 
