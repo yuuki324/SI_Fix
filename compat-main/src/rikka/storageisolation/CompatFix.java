@@ -17,6 +17,7 @@ import android.content.Context;
 import android.content.IContentProvider;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.pm.ProviderInfo;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.net.Uri;
@@ -75,6 +76,9 @@ public final class CompatFix {
     private static IBinder sCurrentServiceBinder;
     private static IBinder.DeathRecipient sCurrentServiceDeath;
 
+    private static volatile int sMediaAppId = -1;
+    private static volatile int sDownloadsAppId = -1;
+
     private CompatFix() {
     }
 
@@ -88,8 +92,18 @@ public final class CompatFix {
         }
     }
 
+    /**
+     * Least-privilege gate for IActivityManager custom tx 1600082770 ("__SR").
+     * Verifies caller authorization BEFORE reading the Parcel or calling enforceInterface()
+     * so unauthorized user-space processes cannot obtain the IService Binder handle or
+     * distinguish tx 1600082770 from an unknown stock AOSP transaction.
+     */
     public static boolean preCheckSrBinder(Parcel data) {
         if (data == null) {
+            return false;
+        }
+        int callingUid = Binder.getCallingUid();
+        if (callingUid != 0 && !isAuthorizedAction2Caller(callingUid)) {
             return false;
         }
         int pos = data.dataPosition();
@@ -100,11 +114,143 @@ public final class CompatFix {
             if (action == 2) {
                 return a1.b.get();
             }
-            return Binder.getCallingUid() == 0;
+            return callingUid == 0;
         } catch (Throwable ignored) {
             data.setDataPosition(pos);
             return false;
         }
+    }
+
+    static boolean isAuthorizedAction2Caller(int callingUid) {
+        try {
+            if (callingUid == 0 || callingUid == 1000) {
+                return true;
+            }
+            if (callingUid < 0) {
+                return false;
+            }
+            int appId = callingUid % 100000;
+            if (appId < 10000) {
+                return false;
+            }
+            int cachedMedia = sMediaAppId;
+            int cachedDownloads = sDownloadsAppId;
+            if ((cachedMedia >= 10000 && appId == cachedMedia)
+                    || (cachedDownloads >= 10000 && appId == cachedDownloads)) {
+                return true;
+            }
+            long identity = Binder.clearCallingIdentity();
+            try {
+                Object pm = (w0.a != null) ? w0.a.a() : null;
+                if (pm == null) {
+                    return false;
+                }
+                if (cachedMedia < 10000) {
+                    int id = resolveProviderAppId(pm, "media");
+                    if (id >= 10000) {
+                        sMediaAppId = id;
+                        if (appId == id) {
+                            return true;
+                        }
+                    }
+                }
+                if (cachedDownloads < 10000) {
+                    int id = resolveProviderAppId(pm, "downloads");
+                    if (id >= 10000) {
+                        sDownloadsAppId = id;
+                        if (appId == id) {
+                            return true;
+                        }
+                    }
+                }
+                String[] pkgs = getPackagesForUid(pm, callingUid);
+                if (pkgs != null) {
+                    int userId = callingUid / 100000;
+                    for (String pkg : pkgs) {
+                        if ("moe.shizuku.redirectstorage".equals(pkg)
+                                || "storage.isolation.manager".equals(pkg)
+                                || "com.android.providers.media".equals(pkg)
+                                || "com.android.providers.media.module".equals(pkg)
+                                || "com.google.android.providers.media.module".equals(pkg)
+                                || "com.android.providers.downloads".equals(pkg)) {
+                            return true;
+                        }
+                        if (hasStorageIsolationPermission(pm, pkg, callingUid, userId)) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            } finally {
+                Binder.restoreCallingIdentity(identity);
+            }
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static int resolveProviderAppId(Object pm, String authority) {
+        try {
+            Object info;
+            if (Build.VERSION.SDK_INT >= 33) {
+                Method m = pm.getClass().getMethod("resolveContentProvider", String.class, long.class, int.class);
+                info = m.invoke(pm, authority, Long.valueOf(0L), Integer.valueOf(0));
+            } else {
+                Method m = pm.getClass().getMethod("resolveContentProvider", String.class, int.class, int.class);
+                info = m.invoke(pm, authority, Integer.valueOf(0), Integer.valueOf(0));
+            }
+            if (info instanceof ProviderInfo) {
+                ProviderInfo pi = (ProviderInfo) info;
+                if (pi.applicationInfo != null && pi.applicationInfo.uid >= 10000) {
+                    return pi.applicationInfo.uid % 100000;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
+    }
+
+    private static String[] getPackagesForUid(Object pm, int uid) {
+        try {
+            Method m = pm.getClass().getMethod("getPackagesForUid", int.class);
+            Object res = m.invoke(pm, Integer.valueOf(uid));
+            if (res instanceof String[]) {
+                return (String[]) res;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static boolean hasStorageIsolationPermission(Object pm, String pkg, int uid, int userId) {
+        String[] perms = new String[]{
+                "moe.shizuku.redirectstorage.permission.MANAGER",
+                "moe.shizuku.redirectstorage.permission.GET_CONFIGURATION"
+        };
+        try {
+            Method checkUid = pm.getClass().getMethod("checkUidPermission", String.class, int.class);
+            for (String perm : perms) {
+                Object r = checkUid.invoke(pm, perm, Integer.valueOf(uid));
+                if (r instanceof Integer && ((Integer) r).intValue() == 0) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (NoSuchMethodException ignored) {
+        } catch (Throwable ignored) {
+            return false;
+        }
+        try {
+            Method checkPerm = pm.getClass().getMethod("checkPermission", String.class, String.class, int.class);
+            for (String perm : perms) {
+                Object r = checkPerm.invoke(pm, perm, pkg, Integer.valueOf(userId));
+                if (r instanceof Integer && ((Integer) r).intValue() == 0) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     public static void registerServiceBinder(final IBinder strongBinder) {
@@ -585,6 +731,9 @@ public final class CompatFix {
             String realPath = null;
             try {
                 realPath = Os.readlink("/proc/self/fd/" + fd);
+                if (realPath != null && realPath.endsWith(" (deleted)")) {
+                    realPath = realPath.substring(0, realPath.length() - 10);
+                }
             } catch (Throwable ignored) {
             }
             if (!isFdPathAllowed(realPath, uri, userId, cfg, false)
@@ -712,15 +861,15 @@ public final class CompatFix {
             return;
         }
         ContentValues cv = updateReq.c;
-        boolean hasData = cv.containsKey("_data") && !TextUtils.isEmpty(cv.getAsString("_data"));
-        boolean hasRel = cv.containsKey("relative_path") && !TextUtils.isEmpty(cv.getAsString("relative_path"));
+        boolean hasData = cv.containsKey("_data") && cv.get("_data") != null;
+        boolean hasRel = cv.containsKey("relative_path") && cv.get("relative_path") != null;
         if (!hasData && !hasRel) {
             return; // Metadata-only update (e.g. IS_PENDING, TITLE) -> allow
         }
         int userId = callingUid / 100000;
         if (!isContentValuesAllowedForMedia(uri, cv, false, userId, cfg)) {
             Log.w(m0.b.a, "ProviderGuard: blocked media update placement uri=" + uri + " uid=" + callingUid);
-            throw new SecurityException("Storage Isolation: update target outside allowed folders");
+            throw new SecurityException("Permission Denial: writing " + uri + " requires permission");
         }
     }
 
@@ -895,6 +1044,10 @@ public final class CompatFix {
             return false;
         }
         String lower = norm.toLowerCase(Locale.ENGLISH);
+        // Deny bare shared-storage roots that attempt to bypass prefix checks
+        if ("/storage/emulated".equals(lower) || "/data/media".equals(lower)) {
+            return false;
+        }
         // Paths outside emulated primary shared storage (e.g. app-private /data/user or external SD UUID)
         // are not governed by emulated storage folder lists.
         if (!lower.startsWith("/storage/emulated/")) {
@@ -1002,12 +1155,15 @@ public final class CompatFix {
         }
         String dataPath = cv.getAsString("_data");
         String relPath = cv.getAsString("relative_path");
-        if (!TextUtils.isEmpty(dataPath)) {
-            if (!isFdPathAllowed(dataPath, uri, userId, cfg, true)) {
+        if (cv.containsKey("_data") && cv.get("_data") != null) {
+            if (TextUtils.isEmpty(dataPath) || !isFdPathAllowed(dataPath, uri, userId, cfg, true)) {
                 return false;
             }
         }
-        if (!TextUtils.isEmpty(relPath)) {
+        if (cv.containsKey("relative_path") && cv.get("relative_path") != null) {
+            if (TextUtils.isEmpty(relPath)) {
+                return false;
+            }
             String synth = "/storage/emulated/" + userId + "/" + relPath;
             if (!isFdPathAllowed(synth, uri, userId, cfg, true)) {
                 return false;
@@ -1091,7 +1247,8 @@ public final class CompatFix {
             suffix = stripLeadingUserSegment(canon.substring("/data/media/".length()));
         } else if (lower.startsWith("/mnt/user/")
                 || lower.startsWith("/mnt/pass_through/")
-                || lower.startsWith("/mnt/androidwritable/")) {
+                || lower.startsWith("/mnt/androidwritable/")
+                || lower.startsWith("/mnt/installer/")) {
             int idx = lower.indexOf("/emulated/");
             if (idx > 0) {
                 suffix = stripLeadingUserSegment(canon.substring(idx + "/emulated/".length()));
@@ -1275,7 +1432,7 @@ public final class CompatFix {
 
     private static void writeDeniedException(Parcel reply, String reason, Uri uri, int callingUid) {
         Log.w(m0.b.a, "ProviderGuard: " + reason + " uri=" + uri + " uid=" + callingUid);
-        reply.writeException(new SecurityException("Storage Isolation: access denied outside allowed folders"));
+        reply.writeException(new SecurityException("Permission Denial: accessing " + uri + " requires permission"));
     }
 
     private static void closeQuietly(Closeable c) {

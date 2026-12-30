@@ -113,7 +113,7 @@ final class DexPatcher {
     static int patchMainDex(File origFile, File compatDexFile, File outFile) throws Exception {
         byte[] origBytes = Main.readAllBytes(origFile);
         if (hasClass(origBytes, T_COMPAT)) {
-            return hasMethod(origBytes, T_COMPAT, "appendNoFolderMediaFilter") ? 10 : 11;
+            return hasMethod(origBytes, T_COMPAT, "isAuthorizedAction2Caller") ? 10 : 11;
         }
         String sha = BinaryPatcher.sha256Hex(origBytes);
         if (!MAIN_DEX_ORIG_SHA256.equals(sha)) {

@@ -180,6 +180,14 @@ def build_compat_main(java: str, javac: str, android_jar: str, d8_jar: str, dexd
         "rikka/storageisolation/f0.java": "package rikka.storageisolation; public final class f0 { public static void b(String... s) {} }",
         "rikka/storageisolation/u0.java": "package rikka.storageisolation; import android.os.IBinder; public class u0 { public IBinder c(String s, IBinder b) { return b; } }",
         "rikka/storageisolation/m0.java": "package rikka.storageisolation; public final class m0 { public static m0 b; public String a; }",
+        "rikka/storageisolation/f1.java": (
+            "package rikka.storageisolation; import android.os.IInterface; "
+            "public final class f1<T extends IInterface> { public final T a() { return null; } }"
+        ),
+        "rikka/storageisolation/w0.java": (
+            "package rikka.storageisolation; import android.os.IInterface; "
+            "public final class w0 { public static final f1<IInterface> a = null; }"
+        ),
         "rikka/storageisolation/h.java": "package rikka.storageisolation; public interface h {}",
         "rikka/storageisolation/m.java": (
             "package rikka.storageisolation; import android.content.ContentValues; import android.net.Uri; import android.os.Bundle; "
