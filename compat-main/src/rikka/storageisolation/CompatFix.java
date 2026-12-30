@@ -33,12 +33,14 @@ import android.text.TextUtils;
 import android.util.Log;
 import android.util.Pair;
 import java.io.Closeable;
+import java.io.FileInputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -75,9 +77,62 @@ public final class CompatFix {
     private static final Object sServiceBinderLock = new Object();
     private static IBinder sCurrentServiceBinder;
     private static IBinder.DeathRecipient sCurrentServiceDeath;
+    private static volatile int sServiceGeneration = 0;
 
     private static volatile int sMediaAppId = -1;
     private static volatile int sDownloadsAppId = -1;
+
+    private static volatile Class<?> sCachedAuthPmClass;
+    private static volatile Method sMethodResolveProvider;
+    private static volatile Method sMethodGetPackagesForUid;
+    private static volatile Method sMethodCheckUidPerm;
+    private static volatile Method sMethodCheckPerm;
+
+    private static final String[] EMPTY_STRINGS = new String[0];
+    private static final int INIT_ACTION2_BUDGET = 2;
+    private static final int INIT_BUDGET_CAPACITY = 512;
+
+    /**
+     * Zero-privilege Binder returned to unisolated apps during Zygisk postAppSpecialize (API 30+).
+     * Answers requestCheckProcess (tx 10005 / 10002) instantaneously with String[0] without waking
+     * daemon, and rejects every other transaction (including INTERFACE_TRANSACTION) so neither the
+     * real IService handle nor its descriptor is ever exposed to unisolated apps.
+     */
+    private static final Binder sNoopServiceStub = new Binder() {
+        @Override
+        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+            if ((code == 10005 || code == 10002) && data != null) {
+                try {
+                    data.enforceInterface("moe.shizuku.redirectstorage.IService");
+                } catch (Throwable ignored) {
+                    return false;
+                }
+                if (reply != null) {
+                    reply.writeNoException();
+                    reply.writeStringArray(EMPTY_STRINGS);
+                }
+                return true;
+            }
+            return false;
+        }
+    };
+
+    private static final ThreadLocal<IBinder> sPendingAction2Binder = new ThreadLocal<>();
+
+    private static final class ProcBudget {
+        int uid;
+        long startTime;
+        int generation;
+        int count;
+    }
+
+    private static final Map<Integer, ProcBudget> sInitBudgetMap =
+            new LinkedHashMap<Integer, ProcBudget>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<Integer, ProcBudget> eldest) {
+                    return size() > INIT_BUDGET_CAPACITY;
+                }
+            };
 
     private CompatFix() {
     }
@@ -93,35 +148,218 @@ public final class CompatFix {
     }
 
     /**
-     * Least-privilege gate for IActivityManager custom tx 1600082770 ("__SR").
-     * Verifies caller authorization BEFORE reading the Parcel or calling enforceInterface()
-     * so unauthorized user-space processes cannot obtain the IService Binder handle or
-     * distinguish tx 1600082770 from an unknown stock AOSP transaction.
+     * Least-privilege, zero-latency gate for IActivityManager custom tx 1600082770 ("__SR").
+     *
+     * 1. Root (uid 0): allowed for all actions (management/daemon IPC).
+     * 2. Privileged callers (system, MediaProvider, DownloadProvider, Manager apps, or holders of
+     *    MANAGER / GET_CONFIGURATION permission) and legacy API < 30: receive real IService (a1.c)
+     *    on action == 2.
+     * 3. All other processes on API 30+: Zygisk libstorage-isolation.so calls action == 2 exactly
+     *    twice during postAppSpecialize BEFORE any app code runs (readiness probe + tx 10005).
+     *    We grant a strict 2-call budget per unique process incarnation (pid, uid, /proc/pid/stat
+     *    starttime, service generation):
+     *      - Isolated UIDs (in a1.a): receive real IService so daemon bind-mounts their namespace.
+     *      - Unisolated UIDs: receive sNoopServiceStub (instant String[0], zero daemon wake-up,
+     *        zero IService handle leak).
+     *    Once the 2-call postAppSpecialize budget is spent, any subsequent probe from app code
+     *    returns false BEFORE reading the Parcel or calling enforceInterface() (indistinguishable
+     *    from an unknown stock AOSP transaction).
      */
     public static boolean preCheckSrBinder(Parcel data) {
+        sPendingAction2Binder.remove();
         if (data == null) {
             return false;
         }
         int callingUid = Binder.getCallingUid();
-        if (callingUid != 0 && !isAuthorizedAction2Caller(callingUid)) {
+        int pos = data.dataPosition();
+        if (callingUid == 0) {
+            try {
+                data.enforceInterface("android.app.IActivityManager");
+                int action = data.readInt();
+                data.setDataPosition(pos);
+                if (action == 2) {
+                    IBinder svc = a1.c;
+                    if (!a1.b.get() || svc == null) {
+                        return false;
+                    }
+                    sPendingAction2Binder.set(svc);
+                    return true;
+                }
+                return true;
+            } catch (Throwable ignored) {
+                data.setDataPosition(pos);
+                return false;
+            }
+        }
+
+        IBinder realService = a1.c;
+        if (!a1.b.get() || realService == null) {
             return false;
         }
-        int pos = data.dataPosition();
+
+        if (Build.VERSION.SDK_INT < 30 || isPrivilegedAction2Caller(callingUid)) {
+            if (!isAction2Parcel(data, pos)) {
+                return false;
+            }
+            sPendingAction2Binder.set(realService);
+            return true;
+        }
+
+        int callingPid = Binder.getCallingPid();
+        long startTime = readProcStartTime(callingPid);
+        int gen = sServiceGeneration;
+        if (startTime >= 0L && isInitBudgetExhausted(callingPid, callingUid, startTime, gen)) {
+            return false;
+        }
+        if (!isAction2Parcel(data, pos)) {
+            return false;
+        }
+        if (startTime >= 0L && !consumeInitBudget(callingPid, callingUid, startTime, gen)) {
+            return false;
+        }
+
+        boolean isolated = a1.a != null && a1.a.contains(Integer.valueOf(callingUid));
+        sPendingAction2Binder.set(isolated ? realService : sNoopServiceStub);
+        return true;
+    }
+
+    /**
+     * Hooked into a1.a() action == 2 right before reply.writeStrongBinder(...).
+     * Returns the per-caller Binder resolved by preCheckSrBinder() (real IService for
+     * privileged/isolated callers, or sNoopServiceStub for unisolated apps).
+     */
+    public static IBinder getAction2ServiceBinder() {
+        IBinder resolved = sPendingAction2Binder.get();
+        sPendingAction2Binder.remove();
+        if (resolved != null) {
+            return resolved;
+        }
+        int callingUid = Binder.getCallingUid();
+        if (callingUid == 0
+                || Build.VERSION.SDK_INT < 30
+                || isPrivilegedAction2Caller(callingUid)
+                || (a1.a != null && a1.a.contains(Integer.valueOf(callingUid)))) {
+            return a1.c;
+        }
+        return sNoopServiceStub;
+    }
+
+    private static boolean isAction2Parcel(Parcel data, int pos) {
         try {
             data.enforceInterface("android.app.IActivityManager");
             int action = data.readInt();
             data.setDataPosition(pos);
-            if (action == 2) {
-                return a1.b.get();
-            }
-            return callingUid == 0;
+            return action == 2;
         } catch (Throwable ignored) {
             data.setDataPosition(pos);
             return false;
         }
     }
 
-    static boolean isAuthorizedAction2Caller(int callingUid) {
+    static boolean isInitBudgetExhausted(int pid, int uid, long startTime, int gen) {
+        synchronized (sInitBudgetMap) {
+            ProcBudget b = sInitBudgetMap.get(Integer.valueOf(pid));
+            return b != null
+                    && b.uid == uid
+                    && b.startTime == startTime
+                    && b.generation == gen
+                    && b.count >= INIT_ACTION2_BUDGET;
+        }
+    }
+
+    static boolean consumeInitBudget(int pid, int uid, long startTime, int gen) {
+        synchronized (sInitBudgetMap) {
+            Integer key = Integer.valueOf(pid);
+            ProcBudget b = sInitBudgetMap.get(key);
+            if (b != null && b.uid == uid && b.startTime == startTime && b.generation == gen) {
+                if (b.count >= INIT_ACTION2_BUDGET) {
+                    return false;
+                }
+                b.count++;
+                return true;
+            }
+            ProcBudget fresh = new ProcBudget();
+            fresh.uid = uid;
+            fresh.startTime = startTime;
+            fresh.generation = gen;
+            fresh.count = 1;
+            sInitBudgetMap.put(key, fresh);
+            return true;
+        }
+    }
+
+    static void clearInitBudget() {
+        synchronized (sInitBudgetMap) {
+            sInitBudgetMap.clear();
+        }
+    }
+
+    private static long readProcStartTime(int pid) {
+        if (pid <= 0) {
+            return -1L;
+        }
+        FileInputStream fis = null;
+        try {
+            fis = new FileInputStream("/proc/" + pid + "/stat");
+            byte[] buf = new byte[512];
+            int total = 0;
+            int n;
+            while (total < buf.length && (n = fis.read(buf, total, buf.length - total)) > 0) {
+                total += n;
+            }
+            return parseProcStartTime(buf, total);
+        } catch (Throwable ignored) {
+            return -1L;
+        } finally {
+            closeQuietly(fis);
+        }
+    }
+
+    /**
+     * Parses Linux /proc/<pid>/stat field 22 (starttime in clock ticks since boot).
+     * Handles arbitrary spaces or parentheses inside comm by locating the LAST ')'.
+     */
+    static long parseProcStartTime(byte[] buf, int len) {
+        if (buf == null || len <= 0) {
+            return -1L;
+        }
+        int rp = -1;
+        for (int i = len - 1; i >= 0; i--) {
+            if (buf[i] == ')') {
+                rp = i;
+                break;
+            }
+        }
+        if (rp < 0) {
+            return -1L;
+        }
+        // Field 2 ends at ')'; space #1 precedes field 3 (state), ..., space #20 precedes field 22 (starttime).
+        int spaces = 0;
+        int idx = rp + 1;
+        while (idx < len && spaces < 20) {
+            if (buf[idx] == ' ') {
+                spaces++;
+            }
+            idx++;
+        }
+        if (spaces != 20 || idx >= len) {
+            return -1L;
+        }
+        long val = 0L;
+        boolean anyDigit = false;
+        while (idx < len) {
+            int c = buf[idx] & 0xFF;
+            if (c < '0' || c > '9') {
+                break;
+            }
+            val = val * 10L + (c - '0');
+            anyDigit = true;
+            idx++;
+        }
+        return anyDigit ? val : -1L;
+    }
+
+    static boolean isPrivilegedAction2Caller(int callingUid) {
         try {
             if (callingUid == 0 || callingUid == 1000) {
                 return true;
@@ -130,7 +368,9 @@ public final class CompatFix {
                 return false;
             }
             int appId = callingUid % 100000;
-            if (appId < 10000) {
+            // Non-app system UIDs (<10000) and isolatedProcess UIDs (>=90000) never host
+            // MediaProvider, DownloadProvider, Manager, or GET_CONFIGURATION plugins.
+            if (appId < 10000 || appId >= 90000) {
                 return false;
             }
             int cachedMedia = sMediaAppId;
@@ -145,6 +385,7 @@ public final class CompatFix {
                 if (pm == null) {
                     return false;
                 }
+                ensureAuthPmMethods(pm.getClass());
                 if (cachedMedia < 10000) {
                     int id = resolveProviderAppId(pm, "media");
                     if (id >= 10000) {
@@ -189,16 +430,48 @@ public final class CompatFix {
         }
     }
 
+    private static void ensureAuthPmMethods(Class<?> pmClass) {
+        if (sCachedAuthPmClass == pmClass) {
+            return;
+        }
+        Method mResolve = null;
+        Method mGetPkgs = null;
+        Method mCheckUid = null;
+        Method mCheckPerm = null;
+        try {
+            mResolve = (Build.VERSION.SDK_INT >= 33)
+                    ? pmClass.getMethod("resolveContentProvider", String.class, long.class, int.class)
+                    : pmClass.getMethod("resolveContentProvider", String.class, int.class, int.class);
+        } catch (Throwable ignored) {
+        }
+        try {
+            mGetPkgs = pmClass.getMethod("getPackagesForUid", int.class);
+        } catch (Throwable ignored) {
+        }
+        try {
+            mCheckUid = pmClass.getMethod("checkUidPermission", String.class, int.class);
+        } catch (Throwable ignored) {
+        }
+        try {
+            mCheckPerm = pmClass.getMethod("checkPermission", String.class, String.class, int.class);
+        } catch (Throwable ignored) {
+        }
+        sMethodResolveProvider = mResolve;
+        sMethodGetPackagesForUid = mGetPkgs;
+        sMethodCheckUidPerm = mCheckUid;
+        sMethodCheckPerm = mCheckPerm;
+        sCachedAuthPmClass = pmClass;
+    }
+
     private static int resolveProviderAppId(Object pm, String authority) {
         try {
-            Object info;
-            if (Build.VERSION.SDK_INT >= 33) {
-                Method m = pm.getClass().getMethod("resolveContentProvider", String.class, long.class, int.class);
-                info = m.invoke(pm, authority, Long.valueOf(0L), Integer.valueOf(0));
-            } else {
-                Method m = pm.getClass().getMethod("resolveContentProvider", String.class, int.class, int.class);
-                info = m.invoke(pm, authority, Integer.valueOf(0), Integer.valueOf(0));
+            Method m = sMethodResolveProvider;
+            if (m == null) {
+                return -1;
             }
+            Object info = (Build.VERSION.SDK_INT >= 33)
+                    ? m.invoke(pm, authority, Long.valueOf(0L), Integer.valueOf(0))
+                    : m.invoke(pm, authority, Integer.valueOf(0), Integer.valueOf(0));
             if (info instanceof ProviderInfo) {
                 ProviderInfo pi = (ProviderInfo) info;
                 if (pi.applicationInfo != null && pi.applicationInfo.uid >= 10000) {
@@ -212,7 +485,10 @@ public final class CompatFix {
 
     private static String[] getPackagesForUid(Object pm, int uid) {
         try {
-            Method m = pm.getClass().getMethod("getPackagesForUid", int.class);
+            Method m = sMethodGetPackagesForUid;
+            if (m == null) {
+                return null;
+            }
             Object res = m.invoke(pm, Integer.valueOf(uid));
             if (res instanceof String[]) {
                 return (String[]) res;
@@ -227,28 +503,31 @@ public final class CompatFix {
                 "moe.shizuku.redirectstorage.permission.MANAGER",
                 "moe.shizuku.redirectstorage.permission.GET_CONFIGURATION"
         };
-        try {
-            Method checkUid = pm.getClass().getMethod("checkUidPermission", String.class, int.class);
-            for (String perm : perms) {
-                Object r = checkUid.invoke(pm, perm, Integer.valueOf(uid));
-                if (r instanceof Integer && ((Integer) r).intValue() == 0) {
-                    return true;
+        Method checkUid = sMethodCheckUidPerm;
+        if (checkUid != null) {
+            try {
+                for (String perm : perms) {
+                    Object r = checkUid.invoke(pm, perm, Integer.valueOf(uid));
+                    if (r instanceof Integer && ((Integer) r).intValue() == 0) {
+                        return true;
+                    }
                 }
+                return false;
+            } catch (Throwable ignored) {
+                return false;
             }
-            return false;
-        } catch (NoSuchMethodException ignored) {
-        } catch (Throwable ignored) {
-            return false;
         }
-        try {
-            Method checkPerm = pm.getClass().getMethod("checkPermission", String.class, String.class, int.class);
-            for (String perm : perms) {
-                Object r = checkPerm.invoke(pm, perm, pkg, Integer.valueOf(userId));
-                if (r instanceof Integer && ((Integer) r).intValue() == 0) {
-                    return true;
+        Method checkPerm = sMethodCheckPerm;
+        if (checkPerm != null) {
+            try {
+                for (String perm : perms) {
+                    Object r = checkPerm.invoke(pm, perm, pkg, Integer.valueOf(userId));
+                    if (r instanceof Integer && ((Integer) r).intValue() == 0) {
+                        return true;
+                    }
                 }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
         }
         return false;
     }
@@ -266,6 +545,8 @@ public final class CompatFix {
             }
             a1.c = strongBinder;
             sCurrentServiceBinder = strongBinder;
+            sServiceGeneration++;
+            clearInitBudget();
             final IBinder.DeathRecipient recipient = new IBinder.DeathRecipient() {
                 @Override
                 public void binderDied() {
@@ -670,22 +951,27 @@ public final class CompatFix {
         boolean isWrite = mode != null && (mode.indexOf('w') >= 0 || mode.indexOf('t') >= 0);
         boolean isTrunc = mode != null && mode.indexOf('t') >= 0;
 
-        // Pre-open check: identify ownership and block destructive write/truncate before provider touches disk
+        // Pre-open check: run eagerly only for write/truncate (to block destructive disk changes
+        // before MediaProvider opens the file). Read-only opens verify /proc/self/fd/<fd> in ~5us
+        // first and only fall back to preCheckMediaUri() if the path is outside allowed folders.
         IContentProvider provider = getUnderlyingProvider(nativeProxy);
-        PreCheckResult pre = preCheckMediaUri(provider, uri, userId, cfg);
+        PreCheckResult pre = null;
         boolean hasGrant = false;
-        if (!pre.owned && isWrite) {
-            if (pre.decided && !pre.allowed) {
-                hasGrant = hasDynamicUriGrant(uri, callingPid, callingUid, true);
-                if (!hasGrant) {
-                    writeDeniedException(reply, "openFile(" + mode + ") pre-check denied", uri, callingUid);
-                    return true;
-                }
-            } else if (isTrunc && !pre.decided) {
-                hasGrant = hasDynamicUriGrant(uri, callingPid, callingUid, true);
-                if (!hasGrant) {
-                    writeDeniedException(reply, "openFile(" + mode + ") truncate pre-check uncertain", uri, callingUid);
-                    return true;
+        if (isWrite) {
+            pre = preCheckMediaUri(provider, uri, userId, cfg);
+            if (!pre.owned) {
+                if (pre.decided && !pre.allowed) {
+                    hasGrant = hasDynamicUriGrant(uri, callingPid, callingUid, true);
+                    if (!hasGrant) {
+                        writeDeniedException(reply, "openFile(" + mode + ") pre-check denied", uri, callingUid);
+                        return true;
+                    }
+                } else if (isTrunc && !pre.decided) {
+                    hasGrant = hasDynamicUriGrant(uri, callingPid, callingUid, true);
+                    if (!hasGrant) {
+                        writeDeniedException(reply, "openFile(" + mode + ") truncate pre-check uncertain", uri, callingUid);
+                        return true;
+                    }
                 }
             }
         }
@@ -724,7 +1010,7 @@ public final class CompatFix {
                 return true;
             }
             int fd = pfd.getFd();
-            if (fd < 0 || pre.owned || hasGrant) {
+            if (fd < 0 || (pre != null && pre.owned) || hasGrant) {
                 reply.setDataPosition(0);
                 return true;
             }
@@ -736,15 +1022,19 @@ public final class CompatFix {
                 }
             } catch (Throwable ignored) {
             }
-            if (!isFdPathAllowed(realPath, uri, userId, cfg, false)
-                    && !hasDynamicUriGrant(uri, callingPid, callingUid, isWrite)) {
-                closeQuietly(afd != null ? afd : pfd);
-                afd = null;
-                pfd = null;
-                reply.setDataPosition(0);
-                reply.setDataSize(0);
-                writeDeniedException(reply, "fd outside allowed scope: " + realPath, uri, callingUid);
-                return true;
+            if (!isFdPathAllowed(realPath, uri, userId, cfg, false)) {
+                boolean owned = (pre != null)
+                        ? pre.owned
+                        : preCheckMediaUri(provider, uri, userId, cfg).owned;
+                if (!owned && !hasDynamicUriGrant(uri, callingPid, callingUid, isWrite)) {
+                    closeQuietly(afd != null ? afd : pfd);
+                    afd = null;
+                    pfd = null;
+                    reply.setDataPosition(0);
+                    reply.setDataSize(0);
+                    writeDeniedException(reply, "fd outside allowed scope: " + realPath, uri, callingUid);
+                    return true;
+                }
             }
             reply.setDataPosition(0);
             return true;

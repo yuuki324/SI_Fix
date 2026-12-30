@@ -113,7 +113,7 @@ final class DexPatcher {
     static int patchMainDex(File origFile, File compatDexFile, File outFile) throws Exception {
         byte[] origBytes = Main.readAllBytes(origFile);
         if (hasClass(origBytes, T_COMPAT)) {
-            return hasMethod(origBytes, T_COMPAT, "isAuthorizedAction2Caller") ? 10 : 11;
+            return hasMethod(origBytes, T_COMPAT, "getAction2ServiceBinder") ? 10 : 11;
         }
         String sha = BinaryPatcher.sha256Hex(origBytes);
         if (!MAIN_DEX_ORIG_SHA256.equals(sha)) {
@@ -507,6 +507,27 @@ final class DexPatcher {
                 for (int i = sputIdx + 1; i <= linkIdx; i++) {
                     impl.removeInstruction(sputIdx + 1);
                 }
+
+                // 1b. Action 2: replace `sget-object reg, a1->c` immediately before `Parcel->writeStrongBinder`
+                //     with `CompatFix.getAction2ServiceBinder()` so unisolated apps receive sNoopServiceStub.
+                insns = impl.getInstructions();
+                int action2SgetIdx = -1;
+                for (int i = 0; i + 1 < insns.size(); i++) {
+                    if (isFieldOp(insns.get(i), Opcode.SGET_OBJECT, "Lrikka/storageisolation/a1;", "c")
+                            && isMethodCall(insns.get(i + 1), "Landroid/os/Parcel;", "writeStrongBinder")) {
+                        action2SgetIdx = i;
+                        break;
+                    }
+                }
+                if (action2SgetIdx < 0) {
+                    throw new IOException("a1.a: action 2 sget c before writeStrongBinder not found");
+                }
+                int regAction2Binder = ((OneRegisterInstruction) insns.get(action2SgetIdx)).getRegisterA();
+                impl.replaceInstruction(action2SgetIdx, new BuilderInstruction35c(
+                        Opcode.INVOKE_STATIC, 0, 0, 0, 0, 0, 0,
+                        mref(T_COMPAT, "getAction2ServiceBinder", "Landroid/os/IBinder;")));
+                impl.addInstruction(action2SgetIdx + 1,
+                        new BuilderInstruction11x(Opcode.MOVE_RESULT_OBJECT, regAction2Binder));
 
                 // 2. Actions 7 & 8: replace IPackageManager.getInstalledPackages / getInstalledApplications
                 patchA1InstalledAction(impl, "getInstalledPackages", dropTries);
