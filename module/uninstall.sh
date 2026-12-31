@@ -36,7 +36,14 @@ if [ -f "$SI_MOD/module.prop" ]; then
       restore_file "$MODDIR/backup/zygisk/$ABI.so" "$SI_MOD/zygisk/$ABI.so" 0644
     done
     restore_file "$MODDIR/backup/main.dex" "$SI_MOD/main.dex" 0644
-    restore_file "$MODDIR/backup/post-fs-data.sh" "$SI_MOD/post-fs-data.sh" 0755
+    # Only restore post-fs-data.sh if it still matches our exact patched copy (preserve user edits)
+    if [ -f "$MODDIR/backup/post-fs-data.sh" ] && [ -f "$SI_MOD/post-fs-data.sh" ]; then
+      EXP_PFSD="$(sed 's/^og -p w /log -p w /' "$MODDIR/backup/post-fs-data.sh")"
+      CUR_PFSD="$(cat "$SI_MOD/post-fs-data.sh")"
+      if [ "$CUR_PFSD" = "$EXP_PFSD" ]; then
+        restore_file "$MODDIR/backup/post-fs-data.sh" "$SI_MOD/post-fs-data.sh" 0755
+      fi
+    fi
   fi
 fi
 
@@ -46,7 +53,7 @@ if [ -f "$SI_CFG/.server_version" ] && [ "$(tr -d '\r\n' < "$SI_CFG/.server_vers
   if [ -f "$TARGET_D" ]; then
     EXP_SHA=$(cat "$MODDIR/cache/daemon-v355.sha256" 2>/dev/null)
     CUR_SHA=$(sha256sum "$TARGET_D" 2>/dev/null | cut -d' ' -f1)
-    if [ -z "$EXP_SHA" ] || [ "$CUR_SHA" = "$EXP_SHA" ]; then
+    if [ -n "$EXP_SHA" ] && [ "$CUR_SHA" = "$EXP_SHA" ]; then
       restore_file "$MODDIR/backup/daemon-v355.orig" "$TARGET_D" 0700
     fi
   fi

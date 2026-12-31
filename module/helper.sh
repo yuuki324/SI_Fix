@@ -21,7 +21,7 @@ ensure_art_env() {
   [ -n "$_ART_ENV_READY" ] && return 0
   _ART_ENV_READY=1
   if [ -r "/init.environ.rc" ]; then
-    while IFS= read -r LINE; do
+    while IFS= read -r LINE || [ -n "$LINE" ]; do
       LINE=$(printf '%s' "$LINE" | tr -d '\r')
       case "$LINE" in
         "    export "*|"	export "*|"export "*)
@@ -117,7 +117,23 @@ atomic_replace() {
   return 0
 }
 
+# Track exact pre-run file snapshots so rollback_and_abort restores the prior state
+# (previous patched version on upgrade, or stock original on fresh install)
 TOUCHED_LIST="$TMP_WORK/touched.list"
+RB_IDX=0
+
+snapshot_and_record() {
+  TARGET="$1"
+  MODE="$2"
+  RB_IDX=$((RB_IDX + 1))
+  RB="$TMP_WORK/rb.$RB_IDX"
+  if ! cp -f "$TARGET" "$RB"; then
+    rm -f "$RB"
+    return 1
+  fi
+  echo "$RB|$TARGET|$MODE" >> "$TOUCHED_LIST"
+  return 0
+}
 
 record_touched() {
   echo "$1|$2|$3" >> "$TOUCHED_LIST"
@@ -167,13 +183,17 @@ patch_so_file() {
           ui_print "- zygisk/$ABI.so: already up to date, skip"
           return 0
         fi
+        if ! snapshot_and_record "$TARGET" 0644; then
+          rm -f "$TMP_OUT"
+          ui_print "! zygisk/$ABI.so: failed to snapshot target for rollback"
+          return 1
+        fi
         if ! atomic_replace "$TMP_OUT" "$TARGET" 0644; then
           rm -f "$TMP_OUT"
           ui_print "! zygisk/$ABI.so: atomic replace failed"
           return 1
         fi
         rm -f "$TMP_OUT"
-        record_touched "$BK" "$TARGET" 0644
         ui_print "- zygisk/$ABI.so: updated from backup & verified"
         return 0
       fi
@@ -185,13 +205,17 @@ patch_so_file() {
     return 0
   elif [ "$RC" -eq 0 ]; then
     backup_once "$TARGET" "$BK"
+    if ! snapshot_and_record "$TARGET" 0644; then
+      rm -f "$TMP_OUT"
+      ui_print "! zygisk/$ABI.so: failed to snapshot target for rollback"
+      return 1
+    fi
     if ! atomic_replace "$TMP_OUT" "$TARGET" 0644; then
       rm -f "$TMP_OUT"
       ui_print "! zygisk/$ABI.so: atomic replace failed"
       return 1
     fi
     rm -f "$TMP_OUT"
-    record_touched "$BK" "$TARGET" 0644
     ui_print "- zygisk/$ABI.so: patched & verified"
     return 0
   else
@@ -220,13 +244,17 @@ patch_main_dex_file() {
           ui_print "- main.dex: already up to date, skip"
           return 0
         fi
+        if ! snapshot_and_record "$TARGET" 0644; then
+          rm -f "$TMP_OUT"
+          ui_print "! main.dex: failed to snapshot target for rollback"
+          return 1
+        fi
         if ! atomic_replace "$TMP_OUT" "$TARGET" 0644; then
           rm -f "$TMP_OUT"
           ui_print "! main.dex: atomic replace failed"
           return 1
         fi
         rm -f "$TMP_OUT"
-        record_touched "$BK" "$TARGET" 0644
         ui_print "- main.dex: updated from backup & verified"
         return 0
       fi
@@ -243,13 +271,17 @@ patch_main_dex_file() {
     return 0
   elif [ "$RC" -eq 0 ]; then
     backup_once "$TARGET" "$BK"
+    if ! snapshot_and_record "$TARGET" 0644; then
+      rm -f "$TMP_OUT"
+      ui_print "! main.dex: failed to snapshot target for rollback"
+      return 1
+    fi
     if ! atomic_replace "$TMP_OUT" "$TARGET" 0644; then
       rm -f "$TMP_OUT"
       ui_print "! main.dex: atomic replace failed"
       return 1
     fi
     rm -f "$TMP_OUT"
-    record_touched "$BK" "$TARGET" 0644
     ui_print "- main.dex: patched & verified"
     return 0
   else
@@ -287,7 +319,9 @@ recover_stock_daemon_backup() {
 
   # 2. Check official Storage Isolation APK(s) installed on this device (supports split APKs)
   if command -v unzip >/dev/null 2>&1; then
-    for LINE in $(pm path moe.shizuku.redirectstorage 2>/dev/null | tr -d '\r'); do
+    PM_PATHS="$TMP_WORK/pm_paths.txt"
+    pm path moe.shizuku.redirectstorage 2>/dev/null | tr -d '\r' > "$PM_PATHS"
+    while IFS= read -r LINE || [ -n "$LINE" ]; do
       APK_PATH=${LINE#package:}
       if [ -n "$APK_PATH" ] && [ -f "$APK_PATH" ]; then
         TMP_EXT="$TMP_WORK/stock_daemon.tmp"
@@ -297,13 +331,14 @@ recover_stock_daemon_backup() {
           mkdir -p "$(dirname "$BK")"
           cp -f "$TMP_EXT" "$BK"
           chmod 0600 "$BK"
-          rm -f "$TMP_EXT"
+          rm -f "$TMP_EXT" "$PM_PATHS"
           ui_print "- daemon-v355: recovered stock v355 binary from installed Manager APK"
           return 0
         fi
         rm -f "$TMP_EXT"
       fi
-    done
+    done < "$PM_PATHS"
+    rm -f "$PM_PATHS"
   fi
   return 1
 }
@@ -318,8 +353,7 @@ patch_daemon_file() {
   run_patcher "$MOD_ROOT/patcher.dex" patch-daemon "$TARGET" "$MOD_ROOT/compat_server.dex" "$TMP_OUT"
   RC=$?
   if [ "$RC" -eq 10 ] || [ "$RC" -eq 11 ]; then
-    recover_stock_daemon_backup "$BK" || true
-    if [ -f "$BK" ]; then
+    if recover_stock_daemon_backup "$BK"; then
       run_patcher "$MOD_ROOT/patcher.dex" patch-daemon "$BK" "$MOD_ROOT/compat_server.dex" "$TMP_OUT"
       BK_RC=$?
       if [ "$BK_RC" -eq 0 ]; then
@@ -330,13 +364,17 @@ patch_daemon_file() {
           return 0
         fi
         cache_patched_daemon "$TMP_OUT" "$MOD_ROOT"
+        if ! snapshot_and_record "$TARGET" 0700; then
+          rm -f "$TMP_OUT"
+          ui_print "! daemon-v355: failed to snapshot target for rollback"
+          return 1
+        fi
         if ! atomic_replace "$TMP_OUT" "$TARGET" 0700; then
           rm -f "$TMP_OUT"
           ui_print "! daemon-v355: atomic replace failed"
           return 1
         fi
         rm -f "$TMP_OUT"
-        record_touched "$BK" "$TARGET" 0700
         ui_print "- daemon-v355: updated from backup & verified"
         return 0
       fi
@@ -345,7 +383,7 @@ patch_daemon_file() {
       return $BK_RC
     fi
     if [ "$RC" -eq 11 ]; then
-      ui_print "! daemon-v355: older patch detected without original backup."
+      ui_print "! daemon-v355: older patch detected without valid original backup."
       ui_print "! Please reinstall core service v355 in Storage Isolation Manager, then re-flash SI_Fix."
       return 2
     fi
@@ -355,13 +393,17 @@ patch_daemon_file() {
   elif [ "$RC" -eq 0 ]; then
     backup_once "$TARGET" "$BK"
     cache_patched_daemon "$TMP_OUT" "$MOD_ROOT"
+    if ! snapshot_and_record "$TARGET" 0700; then
+      rm -f "$TMP_OUT"
+      ui_print "! daemon-v355: failed to snapshot target for rollback"
+      return 1
+    fi
     if ! atomic_replace "$TMP_OUT" "$TARGET" 0700; then
       rm -f "$TMP_OUT"
       ui_print "! daemon-v355: atomic replace failed"
       return 1
     fi
     rm -f "$TMP_OUT"
-    record_touched "$BK" "$TARGET" 0700
     ui_print "- daemon-v355: patched & verified"
     return 0
   else

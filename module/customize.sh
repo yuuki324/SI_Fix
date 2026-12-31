@@ -56,22 +56,28 @@ if [ -f "$SI_MOD/post-fs-data.sh" ] && grep -q '^og -p w ' "$SI_MOD/post-fs-data
   BK="$MODPATH/backup/post-fs-data.sh"
   backup_once "$SI_MOD/post-fs-data.sh" "$BK"
   TMP_PFSD="$TMP_WORK/post-fs-data.sh.fixed"
-  sed 's/^og -p w /log -p w /' "$SI_MOD/post-fs-data.sh" > "$TMP_PFSD" \
+  snapshot_and_record "$SI_MOD/post-fs-data.sh" 0755 \
+    && sed 's/^og -p w /log -p w /' "$SI_MOD/post-fs-data.sh" > "$TMP_PFSD" \
     && atomic_replace "$TMP_PFSD" "$SI_MOD/post-fs-data.sh" 0755 \
     || rollback_and_abort "! Failed to patch post-fs-data.sh"
   rm -f "$TMP_PFSD"
-  record_touched "$BK" "$SI_MOD/post-fs-data.sh" 0755
   ui_print "- post-fs-data.sh: fixed logging command typo"
 fi
 
 # 4. Patch arm64 daemon-v355 (mount isolation + embedded server fixes)
-if [ "$ARCH" = "arm64" ] && [ -f "$SI_CFG/.server_version" ]; then
-  SRV_VER=$(tr -d '\r\n' < "$SI_CFG/.server_version")
-  ui_print "- Detected Storage Isolation core service: v$SRV_VER"
-  if [ "$SRV_VER" = "355" ] && [ -f "$SI_CFG/bin/daemon-v355" ]; then
-    patch_daemon_file "$MODPATH" || rollback_and_abort "! Failed to patch daemon-v355"
+DAEMON_PATCHED=0
+if [ "$ARCH" = "arm64" ]; then
+  if [ -f "$SI_CFG/.server_version" ]; then
+    SRV_VER=$(tr -d '\r\n' < "$SI_CFG/.server_version")
+    ui_print "- Detected Storage Isolation core service: v$SRV_VER"
+    if [ "$SRV_VER" = "355" ] && [ -f "$SI_CFG/bin/daemon-v355" ]; then
+      patch_daemon_file "$MODPATH" || rollback_and_abort "! Failed to patch daemon-v355"
+      DAEMON_PATCHED=1
+    else
+      ui_print "! Core service is not v355 (or daemon-v355 missing), skipped daemon patch"
+    fi
   else
-    ui_print "! Core service is not v355 (or daemon-v355 missing), skipped daemon patch"
+    ui_print "! Core service not installed yet ($SI_CFG/.server_version missing), skipped daemon patch"
   fi
 fi
 
@@ -89,4 +95,8 @@ if [ -d "$MODPATH/cache" ]; then
   [ -f "$MODPATH/cache/daemon-v355.sha256" ] && chmod 0600 "$MODPATH/cache/daemon-v355.sha256"
 fi
 rm -rf "$TMP_WORK"
-ui_print "- All patches verified! Please reboot to apply."
+if [ "$DAEMON_PATCHED" -eq 1 ]; then
+  ui_print "- All patches verified! Please reboot to apply."
+else
+  ui_print "- Zygisk/main.dex patches verified! Re-flash this module after installing core service v355 to patch daemon-v355."
+fi
