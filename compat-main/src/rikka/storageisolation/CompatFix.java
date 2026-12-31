@@ -28,18 +28,23 @@ import android.os.IBinder;
 import android.os.Parcel;
 import android.os.ParcelFileDescriptor;
 import android.os.RemoteException;
+import android.system.ErrnoException;
 import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructStat;
 import android.text.TextUtils;
 import android.util.Log;
 import android.util.Pair;
 import java.io.Closeable;
-import java.io.FileInputStream;
+import java.io.FileDescriptor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -91,6 +96,7 @@ public final class CompatFix {
     private static final String[] EMPTY_STRINGS = new String[0];
     private static final int INIT_ACTION2_BUDGET = 2;
     private static final int INIT_BUDGET_CAPACITY = 512;
+    private static final int ISOLATED_PRUNE_THRESHOLD = 128;
 
     /**
      * Zero-privilege Binder returned to unisolated apps during Zygisk postAppSpecialize (API 30+).
@@ -118,6 +124,12 @@ public final class CompatFix {
     };
 
     private static final ThreadLocal<IBinder> sPendingAction2Binder = new ThreadLocal<>();
+    private static final ThreadLocal<byte[]> sProcStatBuf = new ThreadLocal<byte[]>() {
+        @Override
+        protected byte[] initialValue() {
+            return new byte[512];
+        }
+    };
 
     private static final class ProcBudget {
         int uid;
@@ -133,6 +145,12 @@ public final class CompatFix {
                     return size() > INIT_BUDGET_CAPACITY;
                 }
             };
+
+    // Separate map for isolated UIDs (a1.a) so LRU churn from unisolated processes cannot evict
+    // an active isolated app's exhausted budget and let it re-acquire realService (a1.c).
+    // Dead PIDs are pruned lazily (amortized O(1)) via Os.lstat("/proc/<pid>") when size grows.
+    private static final Map<Integer, ProcBudget> sIsolatedBudgetMap = new HashMap<>();
+    private static int sNextIsolatedPruneSize = ISOLATED_PRUNE_THRESHOLD;
 
     private CompatFix() {
     }
@@ -197,7 +215,11 @@ public final class CompatFix {
             return false;
         }
 
-        if (Build.VERSION.SDK_INT < 30 || isPrivilegedAction2Caller(callingUid)) {
+        // O(1) zero-IPC privileged fast paths: legacy API < 30, system_server, cached Media/DownloadProvider
+        int appId = (callingUid >= 0) ? (callingUid % 100000) : -1;
+        if (Build.VERSION.SDK_INT < 30
+                || callingUid == 1000
+                || (appId >= 10000 && (appId == sMediaAppId || appId == sDownloadsAppId))) {
             if (!isAction2Parcel(data, pos)) {
                 return false;
             }
@@ -208,17 +230,52 @@ public final class CompatFix {
         int callingPid = Binder.getCallingPid();
         long startTime = readProcStartTime(callingPid);
         int gen = sServiceGeneration;
-        if (startTime >= 0L && isInitBudgetExhausted(callingPid, callingUid, startTime, gen)) {
-            return false;
-        }
-        if (!isAction2Parcel(data, pos)) {
-            return false;
-        }
-        if (startTime >= 0L && !consumeInitBudget(callingPid, callingUid, startTime, gen)) {
+        boolean isolated = a1.a != null && a1.a.contains(Integer.valueOf(callingUid));
+        // Always enforce the 2-call budget for isolated UIDs even if /proc/<pid>/stat is unreadable
+        // (startTime == -1L) so realService (a1.c) can never fail open. For unisolated UIDs (which
+        // only ever receive sNoopServiceStub), enforce the budget whenever startTime >= 0L to avoid
+        // PID-reuse collisions on hardened kernels where /proc/<pid>/stat is unreadable.
+        boolean enforceBudget = isolated || startTime >= 0L;
+        int prevCount = enforceBudget
+                ? getInitBudgetCount(callingPid, callingUid, startTime, gen, isolated)
+                : 0;
+
+        if (prevCount >= INIT_ACTION2_BUDGET) {
+            // Budget exhausted: skip getPackagesForUid & package loops; only allow if the UID
+            // currently holds a privileged Storage Isolation permission (supports dynamic runtime
+            // grant of GET_CONFIGURATION without reopening package-lookup overhead to spam probes).
+            if (appId >= 10000 && appId < 90000 && hasUidPermissionFast(callingUid)) {
+                if (!isAction2Parcel(data, pos)) {
+                    return false;
+                }
+                sPendingAction2Binder.set(realService);
+                return true;
+            }
             return false;
         }
 
-        boolean isolated = a1.a != null && a1.a.contains(Integer.valueOf(callingUid));
+        // First call for this process incarnation (prevCount == 0): run full privileged caller check.
+        // On Call #2 inside postAppSpecialize (prevCount == 1, ~0.1ms later), the process was already
+        // verified non-privileged in Call #1 and app code has not started yet, so skip PMS lookup.
+        if (prevCount == 0 && isPrivilegedAction2Caller(callingUid)) {
+            if (!isAction2Parcel(data, pos)) {
+                return false;
+            }
+            sPendingAction2Binder.set(realService);
+            return true;
+        }
+
+        if (!isAction2Parcel(data, pos)) {
+            // Burn 1 budget unit on malformed / non-action-2 probes.
+            if (enforceBudget) {
+                consumeInitBudget(callingPid, callingUid, startTime, gen, isolated);
+            }
+            return false;
+        }
+        if (enforceBudget && !consumeInitBudget(callingPid, callingUid, startTime, gen, isolated)) {
+            return false;
+        }
+
         sPendingAction2Binder.set(isolated ? realService : sNoopServiceStub);
         return true;
     }
@@ -257,20 +314,34 @@ public final class CompatFix {
     }
 
     static boolean isInitBudgetExhausted(int pid, int uid, long startTime, int gen) {
+        boolean isolated = a1.a != null && a1.a.contains(Integer.valueOf(uid));
+        return getInitBudgetCount(pid, uid, startTime, gen, isolated) >= INIT_ACTION2_BUDGET;
+    }
+
+    private static int getInitBudgetCount(int pid, int uid, long startTime, int gen, boolean isolated) {
         synchronized (sInitBudgetMap) {
-            ProcBudget b = sInitBudgetMap.get(Integer.valueOf(pid));
-            return b != null
+            Map<Integer, ProcBudget> map = isolated ? sIsolatedBudgetMap : sInitBudgetMap;
+            ProcBudget b = map.get(Integer.valueOf(pid));
+            if (b != null
                     && b.uid == uid
                     && b.startTime == startTime
-                    && b.generation == gen
-                    && b.count >= INIT_ACTION2_BUDGET;
+                    && b.generation == gen) {
+                return b.count;
+            }
+            return 0;
         }
     }
 
     static boolean consumeInitBudget(int pid, int uid, long startTime, int gen) {
+        boolean isolated = a1.a != null && a1.a.contains(Integer.valueOf(uid));
+        return consumeInitBudget(pid, uid, startTime, gen, isolated);
+    }
+
+    private static boolean consumeInitBudget(int pid, int uid, long startTime, int gen, boolean isolated) {
         synchronized (sInitBudgetMap) {
+            Map<Integer, ProcBudget> map = isolated ? sIsolatedBudgetMap : sInitBudgetMap;
             Integer key = Integer.valueOf(pid);
-            ProcBudget b = sInitBudgetMap.get(key);
+            ProcBudget b = map.get(key);
             if (b != null && b.uid == uid && b.startTime == startTime && b.generation == gen) {
                 if (b.count >= INIT_ACTION2_BUDGET) {
                     return false;
@@ -278,19 +349,55 @@ public final class CompatFix {
                 b.count++;
                 return true;
             }
+            if (isolated && sIsolatedBudgetMap.size() >= sNextIsolatedPruneSize) {
+                pruneDeadIsolatedPidsLocked();
+                sNextIsolatedPruneSize = Math.max(ISOLATED_PRUNE_THRESHOLD, sIsolatedBudgetMap.size() * 2);
+            }
             ProcBudget fresh = new ProcBudget();
             fresh.uid = uid;
             fresh.startTime = startTime;
             fresh.generation = gen;
             fresh.count = 1;
-            sInitBudgetMap.put(key, fresh);
+            map.put(key, fresh);
             return true;
+        }
+    }
+
+    private static void pruneDeadIsolatedPidsLocked() {
+        Iterator<Map.Entry<Integer, ProcBudget>> it = sIsolatedBudgetMap.entrySet().iterator();
+        while (it.hasNext()) {
+            int pid = it.next().getKey().intValue();
+            if (isPidDefinitelyDead(pid)) {
+                it.remove();
+            }
+        }
+    }
+
+    static boolean isPidDefinitelyDead(int pid) {
+        if (pid <= 0) {
+            return true;
+        }
+        try {
+            Os.lstat("/proc/" + pid);
+            return false;
+        } catch (ErrnoException e) {
+            return e.errno == OsConstants.ENOENT;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static int getIsolatedBudgetSize() {
+        synchronized (sInitBudgetMap) {
+            return sIsolatedBudgetMap.size();
         }
     }
 
     static void clearInitBudget() {
         synchronized (sInitBudgetMap) {
             sInitBudgetMap.clear();
+            sIsolatedBudgetMap.clear();
+            sNextIsolatedPruneSize = ISOLATED_PRUNE_THRESHOLD;
         }
     }
 
@@ -298,21 +405,43 @@ public final class CompatFix {
         if (pid <= 0) {
             return -1L;
         }
-        FileInputStream fis = null;
+        FileDescriptor fd = null;
         try {
-            fis = new FileInputStream("/proc/" + pid + "/stat");
-            byte[] buf = new byte[512];
+            fd = Os.open("/proc/" + pid + "/stat", OsConstants.O_RDONLY, 0);
+            byte[] buf = sProcStatBuf.get();
             int total = 0;
             int n;
-            while (total < buf.length && (n = fis.read(buf, total, buf.length - total)) > 0) {
+            while (total < buf.length && (n = Os.read(fd, buf, total, buf.length - total)) > 0) {
                 total += n;
+                // Only early-return once the trailing space after field 22 has been read,
+                // avoiding truncated starttime values on short reads.
+                long parsed = parseProcStartTime(buf, total, true);
+                if (parsed >= 0L) {
+                    return parsed;
+                }
             }
-            return parseProcStartTime(buf, total);
+            long parsed = parseProcStartTime(buf, total, false);
+            if (parsed >= 0L) {
+                return parsed;
+            }
         } catch (Throwable ignored) {
-            return -1L;
         } finally {
-            closeQuietly(fis);
+            if (fd != null) {
+                try {
+                    Os.close(fd);
+                } catch (Throwable ignored) {
+                }
+            }
         }
+        // Fallback when /proc/<pid>/stat is unreadable: derive a non-negative token from /proc/<pid> stat
+        try {
+            StructStat st = Os.lstat("/proc/" + pid);
+            if (st != null && (st.st_ino != 0L || st.st_ctime != 0L)) {
+                return ((st.st_ctime << 24) ^ st.st_ino) & Long.MAX_VALUE;
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1L;
     }
 
     /**
@@ -320,6 +449,10 @@ public final class CompatFix {
      * Handles arbitrary spaces or parentheses inside comm by locating the LAST ')'.
      */
     static long parseProcStartTime(byte[] buf, int len) {
+        return parseProcStartTime(buf, len, false);
+    }
+
+    static long parseProcStartTime(byte[] buf, int len, boolean requireTerminator) {
         if (buf == null || len <= 0) {
             return -1L;
         }
@@ -356,7 +489,13 @@ public final class CompatFix {
             anyDigit = true;
             idx++;
         }
-        return anyDigit ? val : -1L;
+        if (!anyDigit) {
+            return -1L;
+        }
+        if (requireTerminator && (idx >= len || buf[idx] != ' ')) {
+            return -1L;
+        }
+        return val;
     }
 
     static boolean isPrivilegedAction2Caller(int callingUid) {
@@ -404,6 +543,12 @@ public final class CompatFix {
                         }
                     }
                 }
+                // Check per-UID permissions ONCE before iterating packages (avoids redundant N*2
+                // reflection calls on shared-UID apps with multiple packages).
+                Method checkUid = sMethodCheckUidPerm;
+                if (checkUid != null && hasUidStorageIsolationPermission(pm, checkUid, callingUid)) {
+                    return true;
+                }
                 String[] pkgs = getPackagesForUid(pm, callingUid);
                 if (pkgs != null) {
                     int userId = callingUid / 100000;
@@ -416,7 +561,7 @@ public final class CompatFix {
                                 || "com.android.providers.downloads".equals(pkg)) {
                             return true;
                         }
-                        if (hasStorageIsolationPermission(pm, pkg, callingUid, userId)) {
+                        if (checkUid == null && hasPkgStorageIsolationPermission(pm, pkg, userId)) {
                             return true;
                         }
                     }
@@ -427,6 +572,36 @@ public final class CompatFix {
             }
         } catch (Throwable ignored) {
             return false;
+        }
+    }
+
+    private static boolean hasUidPermissionFast(int callingUid) {
+        long identity = Binder.clearCallingIdentity();
+        try {
+            Object pm = (w0.a != null) ? w0.a.a() : null;
+            if (pm == null) {
+                return false;
+            }
+            ensureAuthPmMethods(pm.getClass());
+            Method checkUid = sMethodCheckUidPerm;
+            if (checkUid != null) {
+                return hasUidStorageIsolationPermission(pm, checkUid, callingUid);
+            }
+            // Fallback only on ROMs lacking IPackageManager.checkUidPermission
+            String[] pkgs = getPackagesForUid(pm, callingUid);
+            if (pkgs != null) {
+                int userId = callingUid / 100000;
+                for (String pkg : pkgs) {
+                    if (hasPkgStorageIsolationPermission(pm, pkg, userId)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            Binder.restoreCallingIdentity(identity);
         }
     }
 
@@ -498,38 +673,34 @@ public final class CompatFix {
         return null;
     }
 
-    private static boolean hasStorageIsolationPermission(Object pm, String pkg, int uid, int userId) {
-        String[] perms = new String[]{
-                "moe.shizuku.redirectstorage.permission.MANAGER",
-                "moe.shizuku.redirectstorage.permission.GET_CONFIGURATION"
-        };
-        Method checkUid = sMethodCheckUidPerm;
-        if (checkUid != null) {
-            try {
-                for (String perm : perms) {
-                    Object r = checkUid.invoke(pm, perm, Integer.valueOf(uid));
-                    if (r instanceof Integer && ((Integer) r).intValue() == 0) {
-                        return true;
-                    }
-                }
-                return false;
-            } catch (Throwable ignored) {
-                return false;
+    private static boolean hasUidStorageIsolationPermission(Object pm, Method checkUid, int uid) {
+        try {
+            Object r1 = checkUid.invoke(pm, "moe.shizuku.redirectstorage.permission.MANAGER", Integer.valueOf(uid));
+            if (r1 instanceof Integer && ((Integer) r1).intValue() == 0) {
+                return true;
             }
+            Object r2 = checkUid.invoke(pm, "moe.shizuku.redirectstorage.permission.GET_CONFIGURATION", Integer.valueOf(uid));
+            return r2 instanceof Integer && ((Integer) r2).intValue() == 0;
+        } catch (Throwable ignored) {
+            return false;
         }
+    }
+
+    private static boolean hasPkgStorageIsolationPermission(Object pm, String pkg, int userId) {
         Method checkPerm = sMethodCheckPerm;
-        if (checkPerm != null) {
-            try {
-                for (String perm : perms) {
-                    Object r = checkPerm.invoke(pm, perm, pkg, Integer.valueOf(userId));
-                    if (r instanceof Integer && ((Integer) r).intValue() == 0) {
-                        return true;
-                    }
-                }
-            } catch (Throwable ignored) {
-            }
+        if (checkPerm == null) {
+            return false;
         }
-        return false;
+        try {
+            Object r1 = checkPerm.invoke(pm, "moe.shizuku.redirectstorage.permission.MANAGER", pkg, Integer.valueOf(userId));
+            if (r1 instanceof Integer && ((Integer) r1).intValue() == 0) {
+                return true;
+            }
+            Object r2 = checkPerm.invoke(pm, "moe.shizuku.redirectstorage.permission.GET_CONFIGURATION", pkg, Integer.valueOf(userId));
+            return r2 instanceof Integer && ((Integer) r2).intValue() == 0;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     public static void registerServiceBinder(final IBinder strongBinder) {
