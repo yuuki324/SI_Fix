@@ -87,328 +87,153 @@ file_sha256() {
   sha256sum "$1" 2>/dev/null | cut -d' ' -f1
 }
 
-# Atomically replace target file preserving owner (0:0), mode, and SELinux context
-atomic_replace() {
-  SRC="$1"
-  DST="$2"
-  MODE="$3"
-  TMP="$DST.patchtmp.$$"
-  rm -f "$TMP"
-  if ! cp -f "$SRC" "$TMP"; then
-    rm -f "$TMP"
-    return 1
-  fi
-  chown 0:0 "$TMP" 2>/dev/null || true
-  if ! chmod "$MODE" "$TMP"; then
-    rm -f "$TMP"
-    return 1
-  fi
-  if [ -e "$DST" ]; then
-    if ! chcon --reference="$DST" "$TMP" 2>/dev/null; then
-      CTX=$(ls -Z "$DST" 2>/dev/null)
-      CTX=${CTX%% *}
-      [ -n "$CTX" ] && chcon "$CTX" "$TMP" 2>/dev/null || true
-    fi
-  fi
-  if ! mv -f "$TMP" "$DST"; then
-    rm -f "$TMP"
-    return 1
-  fi
-  return 0
+stock_sha() {
+  case "$1" in
+    main.dex) echo a407674bba778267bac3d50bbdf528fa72fc219f46ef0463ad91bc58a56e82b9 ;;
+    daemon-v355.orig) echo ce07241dfd81e4e3617256574af65117c44d7966d24892623176397e2b9db206 ;;
+    post-fs-data.sh) echo 5a6593e070a1b6c3a36304d1ec758c85ee62b144d06ea29cc2f5553ba7e1069d ;;
+    zygisk/arm64-v8a.so) echo 5b904241f9a4e226e0ec53b40599945845c9db5044672ad9c56d7c6301239fee ;;
+    zygisk/armeabi-v7a.so) echo 3dc3a70cc2cfdf2dd5170d448db509c670ac64664a23f9f06ce89230b2a1e291 ;;
+    zygisk/x86.so) echo 0a94c81ba1a20ba4eeddc344c517f2e3eaffd0cb952cb4bcf957772b32870dc0 ;;
+    zygisk/x86_64.so) echo 32b8c6c23c8d634e8325373fd75401fb4627ccc5b0defa4381f93f35d902b30c ;;
+    *) return 1 ;;
+  esac
 }
 
-# Track exact pre-run file snapshots so rollback_and_abort restores the prior state
-# (previous patched version on upgrade, or stock original on fresh install)
+# Both add-ons use the same module id. Older builds had no per-file installation manifest.
+known_previous() {
+  case "$1:$2" in
+    main.dex:976eddd13f46873dbe09ee56467f78f3eff6c2b874e9929ac6d33b68cd534648|main.dex:22beaf1a32731c17b837b4e64cb7853a89af478b18a085b37618133bccc00bc4|main.dex:d6e3f5d4e4e1e4f5fbbc515f63c2f3de052e1d44e45e86f5069b3dcc6c672b82) return 0 ;;
+    daemon-v355.orig:3cece19e085c7c04cbe9482e541dff274a1ed091ea7a8c1cd286daf176f70737|daemon-v355.orig:14399563f535a3d00a7da575f6187006eb0bdf07c40374ae68046db0d645964a) return 0 ;;
+  esac
+  [ -s "$3.installed" ] && [ "$(cat "$3.installed")" = "$2" ]
+}
+
+# Only rename a verified copy with the correct label. Unlabelled test filesystems lack ls -Z.
+atomic_replace() (
+  src=$1 dst=$2 mode=$3 tmp="$2.patchtmp.$$"
+  trap 'rm -f "$tmp"' EXIT
+  [ -f "$dst" ] && [ ! -L "$dst" ] || exit 1
+  cp -f "$src" "$tmp" && chown 0:0 "$tmp" && chmod "$mode" "$tmp" || exit 1
+  if ! chcon --reference="$dst" "$tmp" 2>/dev/null; then
+    ctx=$(ls -Z "$dst" 2>/dev/null)
+    ctx=${ctx%% *}
+    case "$ctx" in
+      *:*:*) chcon "$ctx" "$tmp" || exit 1 ;;
+      *) [ ! -e /sys/fs/selinux/enforce ] || exit 1 ;;
+    esac
+  fi
+  cmp -s "$src" "$tmp" && mv -f "$tmp" "$dst"
+)
+
 TOUCHED_LIST="$TMP_WORK/touched.list"
 RB_IDX=0
-
 snapshot_and_record() {
-  TARGET="$1"
-  MODE="$2"
   RB_IDX=$((RB_IDX + 1))
   RB="$TMP_WORK/rb.$RB_IDX"
-  if ! cp -f "$TARGET" "$RB"; then
-    rm -f "$RB"
-    return 1
-  fi
-  echo "$RB|$TARGET|$MODE" >> "$TOUCHED_LIST"
-  return 0
+  cp -f "$1" "$RB" && cmp -s "$1" "$RB" &&
+    printf '%s|%s|%s\n' "$RB" "$1" "$2" >> "$TOUCHED_LIST"
 }
 
-record_touched() {
-  echo "$1|$2|$3" >> "$TOUCHED_LIST"
+save_metadata() {
+  if [ -f "$1" ]; then
+    snapshot_and_record "$1" "$2"
+  else
+    printf '%s|%s|%s\n' NEW "$1" "$2" >> "$TOUCHED_LIST"
+  fi
 }
 
 rollback_and_abort() {
-  MSG="$1"
+  failed=0
   if [ -f "$TOUCHED_LIST" ]; then
-    ui_print "! Rolling back partial changes..."
-    while IFS='|' read -r BK DST MODE; do
-      if [ -f "$BK" ] && [ -d "$(dirname "$DST")" ]; then
-        atomic_replace "$BK" "$DST" "$MODE" || true
+    while IFS='|' read -r rb target mode; do
+      [ -n "$target" ] || continue
+      if [ "$rb" = NEW ]; then
+        rm -f "$target" || failed=1
+      else
+        atomic_replace "$rb" "$target" "$mode" || failed=1
       fi
     done < "$TOUCHED_LIST"
   fi
-  rm -rf "$TMP_WORK"
-  abort "$MSG"
-}
-
-backup_once() {
-  TARGET="$1"
-  BK="$2"
-  if [ ! -f "$BK" ]; then
-    mkdir -p "$(dirname "$BK")"
-    cp -f "$TARGET" "$BK"
-    chmod 0600 "$BK"
-  fi
-}
-
-patch_so_file() {
-  ABI="$1"
-  TARGET="$2"
-  MOD_ROOT="$3"
-  [ -f "$TARGET" ] || return 0
-  TMP_OUT="$TMP_WORK/$ABI.so.tmp"
-  BK="$MOD_ROOT/backup/zygisk/$ABI.so"
-  rm -f "$TMP_OUT"
-  run_patcher "$MOD_ROOT/patcher.dex" patch-so "$ABI" "$TARGET" "$TMP_OUT"
-  RC=$?
-  if [ "$RC" -eq 10 ]; then
-    if [ -f "$BK" ]; then
-      run_patcher "$MOD_ROOT/patcher.dex" patch-so "$ABI" "$BK" "$TMP_OUT"
-      BK_RC=$?
-      if [ "$BK_RC" -eq 0 ]; then
-        if [ "$(file_sha256 "$TMP_OUT")" = "$(file_sha256 "$TARGET")" ]; then
-          rm -f "$TMP_OUT"
-          ui_print "- zygisk/$ABI.so: already up to date, skip"
-          return 0
-        fi
-        if ! snapshot_and_record "$TARGET" 0644; then
-          rm -f "$TMP_OUT"
-          ui_print "! zygisk/$ABI.so: failed to snapshot target for rollback"
-          return 1
-        fi
-        if ! atomic_replace "$TMP_OUT" "$TARGET" 0644; then
-          rm -f "$TMP_OUT"
-          ui_print "! zygisk/$ABI.so: atomic replace failed"
-          return 1
-        fi
-        rm -f "$TMP_OUT"
-        ui_print "- zygisk/$ABI.so: updated from backup & verified"
-        return 0
-      fi
-      rm -f "$TMP_OUT"
-      ui_print "! zygisk/$ABI.so: failed to re-patch from backup (rc=$BK_RC)"
-      return $BK_RC
-    fi
-    ui_print "- zygisk/$ABI.so: already patched, skip"
-    return 0
-  elif [ "$RC" -eq 0 ]; then
-    backup_once "$TARGET" "$BK"
-    if ! snapshot_and_record "$TARGET" 0644; then
-      rm -f "$TMP_OUT"
-      ui_print "! zygisk/$ABI.so: failed to snapshot target for rollback"
-      return 1
-    fi
-    if ! atomic_replace "$TMP_OUT" "$TARGET" 0644; then
-      rm -f "$TMP_OUT"
-      ui_print "! zygisk/$ABI.so: atomic replace failed"
-      return 1
-    fi
-    rm -f "$TMP_OUT"
-    ui_print "- zygisk/$ABI.so: patched & verified"
-    return 0
+  if [ "$failed" -ne 0 ]; then
+    ui_print "! Incomplete rollback. Recovery snapshots retained in $TMP_WORK"
   else
-    rm -f "$TMP_OUT"
-    ui_print "! zygisk/$ABI.so: patch failed (rc=$RC, version mismatch or modified file)"
-    return $RC
+    rm -rf "$TMP_WORK"
   fi
+  abort "$1"
 }
 
-patch_main_dex_file() {
-  TARGET="$1"
-  MOD_ROOT="$2"
-  [ -f "$TARGET" ] || return 1
-  TMP_OUT="$TMP_WORK/main.dex.tmp"
-  BK="$MOD_ROOT/backup/main.dex"
-  rm -f "$TMP_OUT"
-  run_patcher "$MOD_ROOT/patcher.dex" patch-main-dex "$TARGET" "$MOD_ROOT/compat_main.dex" "$TMP_OUT"
-  RC=$?
-  if [ "$RC" -eq 10 ] || [ "$RC" -eq 11 ]; then
-    if [ -f "$BK" ]; then
-      run_patcher "$MOD_ROOT/patcher.dex" patch-main-dex "$BK" "$MOD_ROOT/compat_main.dex" "$TMP_OUT"
-      BK_RC=$?
-      if [ "$BK_RC" -eq 0 ]; then
-        if [ "$(file_sha256 "$TMP_OUT")" = "$(file_sha256 "$TARGET")" ]; then
-          rm -f "$TMP_OUT"
-          ui_print "- main.dex: already up to date, skip"
-          return 0
-        fi
-        if ! snapshot_and_record "$TARGET" 0644; then
-          rm -f "$TMP_OUT"
-          ui_print "! main.dex: failed to snapshot target for rollback"
-          return 1
-        fi
-        if ! atomic_replace "$TMP_OUT" "$TARGET" 0644; then
-          rm -f "$TMP_OUT"
-          ui_print "! main.dex: atomic replace failed"
-          return 1
-        fi
-        rm -f "$TMP_OUT"
-        ui_print "- main.dex: updated from backup & verified"
-        return 0
-      fi
-      rm -f "$TMP_OUT"
-      ui_print "! main.dex: failed to re-patch from backup (rc=$BK_RC)"
-      return $BK_RC
+recover_daemon() (
+  old="$SI_MOD/backup/daemon-v355.orig"
+  if [ "$(file_sha256 "$old")" = "$DAEMON_ORIG_SHA256" ]; then
+    cp -f "$old" "$1"
+    exit $?
+  fi
+  pm path moe.shizuku.redirectstorage 2>/dev/null | tr -d '\r' > "$TMP_WORK/apks"
+  while IFS= read -r line; do
+    apk=${line#package:}
+    if [ -f "$apk" ] && unzip -p "$apk" assets/arm64-v8a/daemon > "$1" 2>/dev/null &&
+        [ "$(file_sha256 "$1")" = "$DAEMON_ORIG_SHA256" ]; then
+      exit 0
     fi
-    if [ "$RC" -eq 11 ]; then
-      ui_print "! main.dex: older patch detected without original backup."
-      ui_print "! Reinstall official Zygisk v29.0.1 module first, then re-flash SI_Fix."
-      return 2
-    fi
-    ui_print "- main.dex: already patched, skip"
-    return 0
-  elif [ "$RC" -eq 0 ]; then
-    backup_once "$TARGET" "$BK"
-    if ! snapshot_and_record "$TARGET" 0644; then
-      rm -f "$TMP_OUT"
-      ui_print "! main.dex: failed to snapshot target for rollback"
+  done < "$TMP_WORK/apks"
+  exit 1
+)
+
+# Always rebuild from verified stock. Refuse to replace any unrecognized live file.
+patch_target() {
+  key=$1 live=$2 perm=$3
+  backup="$MODPATH/backup/$key"
+  out="$TMP_WORK/new"
+  expected=$(stock_sha "$key") || return 1
+  current=$(file_sha256 "$live")
+  [ -n "$current" ] && [ ! -L "$live" ] && [ ! -L "$backup" ] || return 1
+  mkdir -p "$(dirname "$backup")" || return 1
+  if [ "$(file_sha256 "$backup")" != "$expected" ]; then
+    if [ "$current" = "$expected" ]; then
+      cp -f "$live" "$backup.tmp" || return 1
+    elif [ "$key" = daemon-v355.orig ]; then
+      recover_daemon "$backup.tmp" || return 1
+    else
+      ui_print "! $key: verified original missing, reinstall stock before updating"
       return 1
     fi
-    if ! atomic_replace "$TMP_OUT" "$TARGET" 0644; then
-      rm -f "$TMP_OUT"
-      ui_print "! main.dex: atomic replace failed"
-      return 1
-    fi
-    rm -f "$TMP_OUT"
-    ui_print "- main.dex: patched & verified"
-    return 0
-  else
-    rm -f "$TMP_OUT"
-    ui_print "! main.dex: patch failed (rc=$RC, version mismatch or modified file)"
-    return $RC
+    [ "$(file_sha256 "$backup.tmp")" = "$expected" ] &&
+      chmod 0600 "$backup.tmp" && mv -f "$backup.tmp" "$backup" || return 1
   fi
+  rm -f "$out"
+  build_target "$key" "$backup" "$out" || return 1
+  [ -s "$out" ] || return 1
+  patched=$(file_sha256 "$out")
+  [ -n "$patched" ] && [ "$patched" != "$expected" ] || return 1
+  if [ "$current" != "$expected" ] && [ "$current" != "$patched" ] &&
+      ! known_previous "$key" "$current" "$backup"; then
+    ui_print "! $key: unrecognized modification, preserving current file"
+    return 1
+  fi
+  save_metadata "$backup.installed" 0600 &&
+    printf '%s\n' "$patched" > "$backup.installed" || return 1
+  if [ "$key" = daemon-v355.orig ]; then
+    mkdir -p "$MODPATH/cache" && chmod 0700 "$MODPATH/cache" &&
+      save_metadata "$MODPATH/cache/daemon-v355" 0700 &&
+      save_metadata "$MODPATH/cache/daemon-v355.sha256" 0600 &&
+      cp -f "$out" "$MODPATH/cache/daemon-v355" &&
+      cmp -s "$out" "$MODPATH/cache/daemon-v355" &&
+      printf '%s\n' "$patched" > "$MODPATH/cache/daemon-v355.sha256" || return 1
+  fi
+  if [ "$current" != "$patched" ]; then
+    [ "$(file_sha256 "$live")" = "$current" ] &&
+      snapshot_and_record "$live" "$perm" &&
+      atomic_replace "$out" "$live" "$perm" || return 1
+  fi
+  ui_print "- $key verified"
 }
 
-cache_patched_daemon() {
-  SRC_DAEMON="$1"
-  MOD_ROOT="$2"
-  mkdir -p "$MOD_ROOT/cache"
-  chmod 0700 "$MOD_ROOT/cache"
-  cp -f "$SRC_DAEMON" "$MOD_ROOT/cache/daemon-v355"
-  chmod 0700 "$MOD_ROOT/cache/daemon-v355"
-  file_sha256 "$MOD_ROOT/cache/daemon-v355" > "$MOD_ROOT/cache/daemon-v355.sha256"
-  chmod 0600 "$MOD_ROOT/cache/daemon-v355.sha256"
-}
-
-# Recover stock v355 daemon into backup if missing (SHA-256 verified against official v355)
-recover_stock_daemon_backup() {
-  BK="$1"
-  [ -f "$BK" ] && [ "$(file_sha256 "$BK")" = "$DAEMON_ORIG_SHA256" ] && return 0
-
-  # 1. Check backup left by a previous direct-patched zygisk-storage-isolation module
-  LEGACY_BK="$SI_MOD/backup/daemon-v355.orig"
-  if [ -f "$LEGACY_BK" ] && [ "$(file_sha256 "$LEGACY_BK")" = "$DAEMON_ORIG_SHA256" ]; then
-    mkdir -p "$(dirname "$BK")"
-    cp -f "$LEGACY_BK" "$BK"
-    chmod 0600 "$BK"
-    ui_print "- daemon-v355: recovered original backup from $SI_MOD/backup"
-    return 0
-  fi
-
-  # 2. Check official Storage Isolation APK(s) installed on this device (supports split APKs)
-  if command -v unzip >/dev/null 2>&1; then
-    PM_PATHS="$TMP_WORK/pm_paths.txt"
-    pm path moe.shizuku.redirectstorage 2>/dev/null | tr -d '\r' > "$PM_PATHS"
-    while IFS= read -r LINE || [ -n "$LINE" ]; do
-      APK_PATH=${LINE#package:}
-      if [ -n "$APK_PATH" ] && [ -f "$APK_PATH" ]; then
-        TMP_EXT="$TMP_WORK/stock_daemon.tmp"
-        rm -f "$TMP_EXT"
-        if unzip -p "$APK_PATH" assets/arm64-v8a/daemon > "$TMP_EXT" 2>/dev/null \
-           && [ "$(file_sha256 "$TMP_EXT")" = "$DAEMON_ORIG_SHA256" ]; then
-          mkdir -p "$(dirname "$BK")"
-          cp -f "$TMP_EXT" "$BK"
-          chmod 0600 "$BK"
-          rm -f "$TMP_EXT" "$PM_PATHS"
-          ui_print "- daemon-v355: recovered stock v355 binary from installed Manager APK"
-          return 0
-        fi
-        rm -f "$TMP_EXT"
-      fi
-    done < "$PM_PATHS"
-    rm -f "$PM_PATHS"
-  fi
-  return 1
-}
-
-patch_daemon_file() {
-  MOD_ROOT="$1"
-  TARGET="$SI_CFG/bin/daemon-v355"
-  [ -f "$TARGET" ] || return 0
-  TMP_OUT="$TMP_WORK/daemon.tmp"
-  BK="$MOD_ROOT/backup/daemon-v355.orig"
-  rm -f "$TMP_OUT"
-  run_patcher "$MOD_ROOT/patcher.dex" patch-daemon "$TARGET" "$MOD_ROOT/compat_server.dex" "$TMP_OUT"
-  RC=$?
-  if [ "$RC" -eq 10 ] || [ "$RC" -eq 11 ]; then
-    if recover_stock_daemon_backup "$BK"; then
-      run_patcher "$MOD_ROOT/patcher.dex" patch-daemon "$BK" "$MOD_ROOT/compat_server.dex" "$TMP_OUT"
-      BK_RC=$?
-      if [ "$BK_RC" -eq 0 ]; then
-        if [ "$(file_sha256 "$TMP_OUT")" = "$(file_sha256 "$TARGET")" ]; then
-          cache_patched_daemon "$TARGET" "$MOD_ROOT"
-          rm -f "$TMP_OUT"
-          ui_print "- daemon-v355: already up to date, skip"
-          return 0
-        fi
-        cache_patched_daemon "$TMP_OUT" "$MOD_ROOT"
-        if ! snapshot_and_record "$TARGET" 0700; then
-          rm -f "$TMP_OUT"
-          ui_print "! daemon-v355: failed to snapshot target for rollback"
-          return 1
-        fi
-        if ! atomic_replace "$TMP_OUT" "$TARGET" 0700; then
-          rm -f "$TMP_OUT"
-          ui_print "! daemon-v355: atomic replace failed"
-          return 1
-        fi
-        rm -f "$TMP_OUT"
-        ui_print "- daemon-v355: updated from backup & verified"
-        return 0
-      fi
-      rm -f "$TMP_OUT"
-      ui_print "! daemon-v355: failed to re-patch from backup (rc=$BK_RC)"
-      return $BK_RC
-    fi
-    if [ "$RC" -eq 11 ]; then
-      ui_print "! daemon-v355: older patch detected without valid original backup."
-      ui_print "! Please reinstall core service v355 in Storage Isolation Manager, then re-flash SI_Fix."
-      return 2
-    fi
-    cache_patched_daemon "$TARGET" "$MOD_ROOT"
-    ui_print "- daemon-v355: already patched, skip"
-    return 0
-  elif [ "$RC" -eq 0 ]; then
-    backup_once "$TARGET" "$BK"
-    cache_patched_daemon "$TMP_OUT" "$MOD_ROOT"
-    if ! snapshot_and_record "$TARGET" 0700; then
-      rm -f "$TMP_OUT"
-      ui_print "! daemon-v355: failed to snapshot target for rollback"
-      return 1
-    fi
-    if ! atomic_replace "$TMP_OUT" "$TARGET" 0700; then
-      rm -f "$TMP_OUT"
-      ui_print "! daemon-v355: atomic replace failed"
-      return 1
-    fi
-    rm -f "$TMP_OUT"
-    ui_print "- daemon-v355: patched & verified"
-    return 0
-  else
-    rm -f "$TMP_OUT"
-    ui_print "! daemon-v355: patch failed (rc=$RC, version mismatch or modified file)"
-    return $RC
-  fi
-}
+build_target() (
+  case "$1" in
+    post-fs-data.sh) sed 's/^og -p w /log -p w /' "$2" > "$3" ;;
+    daemon-v355.orig) run_patcher "$MODPATH/patcher.dex" patch-daemon "$2" "$MODPATH/compat_server.dex" "$3" ;;
+    main.dex) run_patcher "$MODPATH/patcher.dex" patch-main-dex "$2" "$MODPATH/compat_main.dex" "$3" ;;
+    zygisk/*.so) abi=${1##*/}; run_patcher "$MODPATH/patcher.dex" patch-so "${abi%.so}" "$2" "$3" ;;
+  esac
+)

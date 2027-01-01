@@ -41,6 +41,9 @@ jobs:
             sh -n "$f"
           done
 
+      - name: Exercise installer failure paths
+        run: bash scripts/test_install.sh
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:

@@ -308,9 +308,14 @@ def build_compat_server(java: str, javac: str, android_jar: str, d8_jar: str, de
             "    public static int \u6ca1\u6536\u732b\u62b1\u6795(String a, int b, int c, String d, long e, String f, List g, Set h, Set i) { return 0; }\n"
             "}\n"
         ),
+        "rikka/storageisolation/t.java": (
+            "package rikka.storageisolation; public final class t {"
+            "public static boolean \u8868\u4ee5\u4e3a\u9171\u5c31\u8d62\u5566() { return true; } }"
+        ),
         "rikka/storageisolation/v2.java": (
             "package rikka.storageisolation;\n"
             "public final class v2 {\n"
+            "    public static java.util.List<String> \u55e1\u55e1\u55e1(int uid, boolean refresh) { return null; }\n"
             "    public static int \u574f\u8036() { return -1; }\n"
             "    public static int \u7830\u7830\u7830() { return -1; }\n"
             "}\n"

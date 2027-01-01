@@ -31,7 +31,6 @@ import android.os.RemoteException;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
-import android.system.StructStat;
 import android.text.TextUtils;
 import android.util.Log;
 import android.util.Pair;
@@ -43,8 +42,6 @@ import java.lang.reflect.Method;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -82,7 +79,6 @@ public final class CompatFix {
     private static final Object sServiceBinderLock = new Object();
     private static IBinder sCurrentServiceBinder;
     private static IBinder.DeathRecipient sCurrentServiceDeath;
-    private static volatile int sServiceGeneration = 0;
 
     private static volatile int sMediaAppId = -1;
     private static volatile int sDownloadsAppId = -1;
@@ -95,8 +91,7 @@ public final class CompatFix {
 
     private static final String[] EMPTY_STRINGS = new String[0];
     private static final int INIT_ACTION2_BUDGET = 2;
-    private static final int INIT_BUDGET_CAPACITY = 512;
-    private static final int ISOLATED_PRUNE_THRESHOLD = 128;
+    private static final int PRUNE_THRESHOLD = 128;
 
     /**
      * Zero-privilege Binder returned to unisolated apps during Zygisk postAppSpecialize (API 30+).
@@ -134,23 +129,11 @@ public final class CompatFix {
     private static final class ProcBudget {
         int uid;
         long startTime;
-        int generation;
         int count;
     }
 
-    private static final Map<Integer, ProcBudget> sInitBudgetMap =
-            new LinkedHashMap<Integer, ProcBudget>(64, 0.75f, true) {
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<Integer, ProcBudget> eldest) {
-                    return size() > INIT_BUDGET_CAPACITY;
-                }
-            };
-
-    // Separate map for isolated UIDs (a1.a) so LRU churn from unisolated processes cannot evict
-    // an active isolated app's exhausted budget and let it re-acquire realService (a1.c).
-    // Dead PIDs are pruned lazily (amortized O(1)) via Os.lstat("/proc/<pid>") when size grows.
-    private static final Map<Integer, ProcBudget> sIsolatedBudgetMap = new HashMap<>();
-    private static int sNextIsolatedPruneSize = ISOLATED_PRUNE_THRESHOLD;
+    // A service restart or a change of isolation policy does not create a new app process.
+    private static final LinkedHashMap<Integer, ProcBudget> budgets = new LinkedHashMap<>();
 
     private CompatFix() {
     }
@@ -165,24 +148,8 @@ public final class CompatFix {
         }
     }
 
-    /**
-     * Least-privilege, zero-latency gate for IActivityManager custom tx 1600082770 ("__SR").
-     *
-     * 1. Root (uid 0): allowed for all actions (management/daemon IPC).
-     * 2. Privileged callers (system, MediaProvider, DownloadProvider, Manager apps, or holders of
-     *    MANAGER / GET_CONFIGURATION permission) and legacy API < 30: receive real IService (a1.c)
-     *    on action == 2.
-     * 3. All other processes on API 30+: Zygisk libstorage-isolation.so calls action == 2 exactly
-     *    twice during postAppSpecialize BEFORE any app code runs (readiness probe + tx 10005).
-     *    We grant a strict 2-call budget per unique process incarnation (pid, uid, /proc/pid/stat
-     *    starttime, service generation):
-     *      - Isolated UIDs (in a1.a): receive real IService so daemon bind-mounts their namespace.
-     *      - Unisolated UIDs: receive sNoopServiceStub (instant String[0], zero daemon wake-up,
-     *        zero IService handle leak).
-     *    Once the 2-call postAppSpecialize budget is spent, any subsequent probe from app code
-     *    returns false BEFORE reading the Parcel or calling enforceInterface() (indistinguishable
-     *    from an unknown stock AOSP transaction).
-     */
+    // Native startup uses two handshakes. Rate limiting is not caller authentication.
+    // Administrative permissions must still be enforced by the service.
     public static boolean preCheckSrBinder(Parcel data) {
         sPendingAction2Binder.remove();
         if (data == null) {
@@ -229,16 +196,8 @@ public final class CompatFix {
 
         int callingPid = Binder.getCallingPid();
         long startTime = readProcStartTime(callingPid);
-        int gen = sServiceGeneration;
-        boolean isolated = a1.a != null && a1.a.contains(Integer.valueOf(callingUid));
-        // Always enforce the 2-call budget for isolated UIDs even if /proc/<pid>/stat is unreadable
-        // (startTime == -1L) so realService (a1.c) can never fail open. For unisolated UIDs (which
-        // only ever receive sNoopServiceStub), enforce the budget whenever startTime >= 0L to avoid
-        // PID-reuse collisions on hardened kernels where /proc/<pid>/stat is unreadable.
-        boolean enforceBudget = isolated || startTime >= 0L;
-        int prevCount = enforceBudget
-                ? getInitBudgetCount(callingPid, callingUid, startTime, gen, isolated)
-                : 0;
+        boolean isolated = a1.a != null && a1.a.contains(callingUid);
+        int prevCount = getInitBudgetCount(callingPid, callingUid, startTime);
 
         if (prevCount >= INIT_ACTION2_BUDGET) {
             // Budget exhausted: skip getPackagesForUid & package loops; only allow if the UID
@@ -254,9 +213,7 @@ public final class CompatFix {
             return false;
         }
 
-        // First call for this process incarnation (prevCount == 0): run full privileged caller check.
-        // On Call #2 inside postAppSpecialize (prevCount == 1, ~0.1ms later), the process was already
-        // verified non-privileged in Call #1 and app code has not started yet, so skip PMS lookup.
+        // The second ordinary handshake reuses the first call's negative permission check.
         if (prevCount == 0 && isPrivilegedAction2Caller(callingUid)) {
             if (!isAction2Parcel(data, pos)) {
                 return false;
@@ -267,14 +224,10 @@ public final class CompatFix {
 
         if (!isAction2Parcel(data, pos)) {
             // Burn 1 budget unit on malformed / non-action-2 probes.
-            if (enforceBudget) {
-                consumeInitBudget(callingPid, callingUid, startTime, gen, isolated);
-            }
+            consumeInitBudget(callingPid, callingUid, startTime);
             return false;
         }
-        if (enforceBudget && !consumeInitBudget(callingPid, callingUid, startTime, gen, isolated)) {
-            return false;
-        }
+        if (!consumeInitBudget(callingPid, callingUid, startTime)) return false;
 
         sPendingAction2Binder.set(isolated ? realService : sNoopServiceStub);
         return true;
@@ -291,13 +244,6 @@ public final class CompatFix {
         if (resolved != null) {
             return resolved;
         }
-        int callingUid = Binder.getCallingUid();
-        if (callingUid == 0
-                || Build.VERSION.SDK_INT < 30
-                || isPrivilegedAction2Caller(callingUid)
-                || (a1.a != null && a1.a.contains(Integer.valueOf(callingUid)))) {
-            return a1.c;
-        }
         return sNoopServiceStub;
     }
 
@@ -313,64 +259,54 @@ public final class CompatFix {
         }
     }
 
-    static boolean isInitBudgetExhausted(int pid, int uid, long startTime, int gen) {
-        boolean isolated = a1.a != null && a1.a.contains(Integer.valueOf(uid));
-        return getInitBudgetCount(pid, uid, startTime, gen, isolated) >= INIT_ACTION2_BUDGET;
+    private static boolean sameProcess(ProcBudget b, int uid, long start) {
+        // An unreadable stat is not evidence of PID reuse.
+        return b != null && b.uid == uid
+                && (start < 0 || b.startTime < 0 || b.startTime == start);
     }
 
-    private static int getInitBudgetCount(int pid, int uid, long startTime, int gen, boolean isolated) {
-        synchronized (sInitBudgetMap) {
-            Map<Integer, ProcBudget> map = isolated ? sIsolatedBudgetMap : sInitBudgetMap;
-            ProcBudget b = map.get(Integer.valueOf(pid));
-            if (b != null
-                    && b.uid == uid
-                    && b.startTime == startTime
-                    && b.generation == gen) {
-                return b.count;
-            }
-            return 0;
+    static int getInitBudgetCount(int pid, int uid, long start) {
+        synchronized (budgets) {
+            ProcBudget b = budgets.get(pid);
+            if (!sameProcess(b, uid, start)) return 0;
+            if (b.startTime < 0) b.startTime = start;
+            return b.count;
         }
     }
 
-    static boolean consumeInitBudget(int pid, int uid, long startTime, int gen) {
-        boolean isolated = a1.a != null && a1.a.contains(Integer.valueOf(uid));
-        return consumeInitBudget(pid, uid, startTime, gen, isolated);
-    }
-
-    private static boolean consumeInitBudget(int pid, int uid, long startTime, int gen, boolean isolated) {
-        synchronized (sInitBudgetMap) {
-            Map<Integer, ProcBudget> map = isolated ? sIsolatedBudgetMap : sInitBudgetMap;
-            Integer key = Integer.valueOf(pid);
-            ProcBudget b = map.get(key);
-            if (b != null && b.uid == uid && b.startTime == startTime && b.generation == gen) {
-                if (b.count >= INIT_ACTION2_BUDGET) {
-                    return false;
-                }
+    static boolean consumeInitBudget(int pid, int uid, long start) {
+        // Rotate two oldest candidates per insertion. Never do filesystem I/O under the lock.
+        synchronized (budgets) {
+            ProcBudget b = budgets.get(pid);
+            if (sameProcess(b, uid, start)) {
+                if (b.startTime < 0) b.startTime = start;
+                if (b.count >= INIT_ACTION2_BUDGET) return false;
                 b.count++;
                 return true;
             }
-            if (isolated && sIsolatedBudgetMap.size() >= sNextIsolatedPruneSize) {
-                pruneDeadIsolatedPidsLocked();
-                sNextIsolatedPruneSize = Math.max(ISOLATED_PRUNE_THRESHOLD, sIsolatedBudgetMap.size() * 2);
-            }
-            ProcBudget fresh = new ProcBudget();
-            fresh.uid = uid;
-            fresh.startTime = startTime;
-            fresh.generation = gen;
-            fresh.count = 1;
-            map.put(key, fresh);
-            return true;
+            b = new ProcBudget();
+            b.uid = uid;
+            b.startTime = start;
+            b.count = 1;
+            budgets.put(pid, b);
+            if (budgets.size() <= PRUNE_THRESHOLD) return true;
         }
-    }
-
-    private static void pruneDeadIsolatedPidsLocked() {
-        Iterator<Map.Entry<Integer, ProcBudget>> it = sIsolatedBudgetMap.entrySet().iterator();
-        while (it.hasNext()) {
-            int pid = it.next().getKey().intValue();
-            if (isPidDefinitelyDead(pid)) {
-                it.remove();
+        for (int i = 0; i < 2; i++) {
+            Integer key;
+            ProcBudget old;
+            synchronized (budgets) {
+                if (budgets.isEmpty()) break;
+                key = budgets.keySet().iterator().next();
+                old = budgets.remove(key);
+                budgets.put(key, old);
+            }
+            if (key != pid && isPidDefinitelyDead(key)) {
+                synchronized (budgets) {
+                    if (budgets.get(key) == old) budgets.remove(key);
+                }
             }
         }
+        return true;
     }
 
     static boolean isPidDefinitelyDead(int pid) {
@@ -384,20 +320,6 @@ public final class CompatFix {
             return e.errno == OsConstants.ENOENT;
         } catch (Throwable ignored) {
             return false;
-        }
-    }
-
-    static int getIsolatedBudgetSize() {
-        synchronized (sInitBudgetMap) {
-            return sIsolatedBudgetMap.size();
-        }
-    }
-
-    static void clearInitBudget() {
-        synchronized (sInitBudgetMap) {
-            sInitBudgetMap.clear();
-            sIsolatedBudgetMap.clear();
-            sNextIsolatedPruneSize = ISOLATED_PRUNE_THRESHOLD;
         }
     }
 
@@ -432,14 +354,6 @@ public final class CompatFix {
                 } catch (Throwable ignored) {
                 }
             }
-        }
-        // Fallback when /proc/<pid>/stat is unreadable: derive a non-negative token from /proc/<pid> stat
-        try {
-            StructStat st = Os.lstat("/proc/" + pid);
-            if (st != null && (st.st_ino != 0L || st.st_ctime != 0L)) {
-                return ((st.st_ctime << 24) ^ st.st_ino) & Long.MAX_VALUE;
-            }
-        } catch (Throwable ignored) {
         }
         return -1L;
     }
@@ -543,27 +457,13 @@ public final class CompatFix {
                         }
                     }
                 }
-                // Check per-UID permissions ONCE before iterating packages (avoids redundant N*2
-                // reflection calls on shared-UID apps with multiple packages).
+                // Never grant a service handle solely on the basis of an installed package name.
                 Method checkUid = sMethodCheckUidPerm;
-                if (checkUid != null && hasUidStorageIsolationPermission(pm, checkUid, callingUid)) {
-                    return true;
-                }
-                String[] pkgs = getPackagesForUid(pm, callingUid);
-                if (pkgs != null) {
-                    int userId = callingUid / 100000;
-                    for (String pkg : pkgs) {
-                        if ("moe.shizuku.redirectstorage".equals(pkg)
-                                || "storage.isolation.manager".equals(pkg)
-                                || "com.android.providers.media".equals(pkg)
-                                || "com.android.providers.media.module".equals(pkg)
-                                || "com.google.android.providers.media.module".equals(pkg)
-                                || "com.android.providers.downloads".equals(pkg)) {
-                            return true;
-                        }
-                        if (checkUid == null && hasPkgStorageIsolationPermission(pm, pkg, userId)) {
-                            return true;
-                        }
+                if (checkUid != null) return hasUidStorageIsolationPermission(pm, checkUid, callingUid);
+                String[] packages = getPackagesForUid(pm, callingUid);
+                if (packages != null) {
+                    for (String pkg : packages) {
+                        if (hasPkgStorageIsolationPermission(pm, pkg, callingUid / 100000)) return true;
                     }
                 }
                 return false;
@@ -716,8 +616,6 @@ public final class CompatFix {
             }
             a1.c = strongBinder;
             sCurrentServiceBinder = strongBinder;
-            sServiceGeneration++;
-            clearInitBudget();
             final IBinder.DeathRecipient recipient = new IBinder.DeathRecipient() {
                 @Override
                 public void binderDied() {
@@ -746,12 +644,27 @@ public final class CompatFix {
         }
     }
 
-    public static void onClientBinderDied(IBinder deadBinder) {
-        i0 current = d1.b;
-        if (current == null || current.asBinder() == deadBinder) {
-            d1.b = null;
+    // Called instead of the original incremental List.iterator() loop on a full snapshot.
+    public static java.util.Iterator<?> installSnapshot(List<ModulePackageConfig> entries) {
+        Map<String, ModulePackageConfig> policy = new java.util.HashMap<>();
+        for (ModulePackageConfig entry : entries) policy.put(String.valueOf(entry.b), entry);
+        synchronized (d1.a) {
             d1.a.clear();
+            d1.a.putAll(policy);
         }
+        return Collections.emptyList().iterator();
+    }
+
+    public static synchronized void publishClient(i0 client) throws RemoteException {
+        if (!client.asBinder().isBinderAlive()) throw new RemoteException();
+        d1.b = client;
+    }
+
+    public static synchronized boolean onClientBinderDied(IBinder deadBinder) {
+        if (d1.b == null || d1.b.asBinder() != deadBinder) return false;
+        d1.b = null;
+        // Retain the last known policy during disconnection. The next full snapshot replaces it.
+        return true;
     }
 
     public static List<?> getInstalledList(Object pm, String methodName, long flags, int userId) {
@@ -888,10 +801,11 @@ public final class CompatFix {
         }
         int pos = data.dataPosition();
         try {
+            // This hook runs on the proxy side before Binder has rewound the outgoing data.
+            data.setDataPosition(0);
             data.enforceInterface("android.os.IVold");
             int uid = data.readInt();
             int pid = data.readInt();
-            data.setDataPosition(pos);
             if (a1.a.contains(Integer.valueOf(uid))) {
                 String op = (code == sTxRemountAppStorageDirs)
                         ? "remountAppStorageDirs"
@@ -901,14 +815,16 @@ public final class CompatFix {
                         op, Integer.valueOf(uid), Integer.valueOf(pid)));
                 if (reply != null) {
                     reply.writeNoException();
+                    reply.setDataPosition(0);
                 }
                 return true;
             }
             return false;
         } catch (Throwable th) {
-            data.setDataPosition(pos);
             Log.w(m0.b.a, "interceptVoldAppStorageDirs failed", th);
             return false;
+        } finally {
+            data.setDataPosition(pos);
         }
     }
 
@@ -1026,12 +942,14 @@ public final class CompatFix {
         if (!TextUtils.isEmpty(dataPath)) {
             String dl = dataPath.toLowerCase(Locale.ENGLISH);
             if (dataPath.indexOf("..") >= 0 || dataPath.indexOf('\\') >= 0
+                    || dl.startsWith("/storage/emulated/")
                     || dl.startsWith("/storage/self/primary")
                     || dl.startsWith("/sdcard")
                     || dl.startsWith("/data/media/")
                     || dl.startsWith("/mnt/")) {
                 String norm = normalizeStoragePath(dataPath, userId);
-                if (norm != null && !norm.equals(dataPath)) {
+                if (norm == null) throw new SecurityException("Invalid storage owner");
+                if (!norm.equals(dataPath)) {
                     cv.put("_data", norm);
                 }
             }
@@ -1055,7 +973,7 @@ public final class CompatFix {
     }
 
     // =========================================================================
-    // Clean-Room Provider Guard (zero daemon, zero kprobe, zero POSIX I/O cost)
+    // Provider Guard for intercepted content operations
     // =========================================================================
 
     /**
@@ -1107,8 +1025,8 @@ public final class CompatFix {
             uri = Uri.CREATOR.createFromParcel(data);
             mode = (code == TX_OPEN_TYPED_ASSET_FILE) ? "r" : data.readString();
         } catch (Throwable th) {
-            data.setDataPosition(dataPos);
-            return false;
+            writeDeniedException(reply, "unreadable provider request", null, callingUid);
+            return true;
         } finally {
             data.setDataPosition(dataPos);
         }
@@ -1119,30 +1037,28 @@ public final class CompatFix {
 
         int userId = callingUid / 100000;
         int callingPid = Binder.getCallingPid();
-        boolean isWrite = mode != null && (mode.indexOf('w') >= 0 || mode.indexOf('t') >= 0);
-        boolean isTrunc = mode != null && mode.indexOf('t') >= 0;
+        final boolean isWrite;
+        try {
+            int bits = ParcelFileDescriptor.parseMode(mode);
+            isWrite = (bits & (ParcelFileDescriptor.MODE_WRITE_ONLY | ParcelFileDescriptor.MODE_TRUNCATE)) != 0;
+        } catch (RuntimeException e) {
+            writeDeniedException(reply, "invalid open mode", uri, callingUid);
+            return true;
+        }
 
         // Pre-open check: run eagerly only for write/truncate (to block destructive disk changes
-        // before MediaProvider opens the file). Read-only opens verify /proc/self/fd/<fd> in ~5us
+        // before MediaProvider opens the file). Read-only opens verify /proc/self/fd/<fd>
         // first and only fall back to preCheckMediaUri() if the path is outside allowed folders.
         IContentProvider provider = getUnderlyingProvider(nativeProxy);
         PreCheckResult pre = null;
         boolean hasGrant = false;
         if (isWrite) {
             pre = preCheckMediaUri(provider, uri, userId, cfg);
-            if (!pre.owned) {
-                if (pre.decided && !pre.allowed) {
-                    hasGrant = hasDynamicUriGrant(uri, callingPid, callingUid, true);
-                    if (!hasGrant) {
-                        writeDeniedException(reply, "openFile(" + mode + ") pre-check denied", uri, callingUid);
-                        return true;
-                    }
-                } else if (isTrunc && !pre.decided) {
-                    hasGrant = hasDynamicUriGrant(uri, callingPid, callingUid, true);
-                    if (!hasGrant) {
-                        writeDeniedException(reply, "openFile(" + mode + ") truncate pre-check uncertain", uri, callingUid);
-                        return true;
-                    }
+            if (!pre.owned && (!pre.decided || !pre.allowed)) {
+                hasGrant = hasDynamicUriGrant(uri, callingPid, callingUid, true);
+                if (!hasGrant) {
+                    writeDeniedException(reply, "write pre-check failed", uri, callingUid);
+                    return true;
                 }
             }
         }
@@ -1156,18 +1072,18 @@ public final class CompatFix {
 
         // Post-open FD real-path verification via /proc/self/fd/<fd>
         reply.setDataPosition(0);
-        if (reply.dataSize() < 4 || reply.readInt() != 0) {
+        if (!reply.hasFileDescriptors()) {
             reply.setDataPosition(0);
-            return true; // Exception already written by MediaProvider
-        }
-        if (reply.dataAvail() < 4 || reply.readInt() == 0) {
-            reply.setDataPosition(0);
-            return true; // Null result
+            return true; // Preserve the provider's exception or null response.
         }
 
         ParcelFileDescriptor pfd = null;
         AssetFileDescriptor afd = null;
         try {
+            reply.readException(); // also consumes StrictMode and AppOps response headers
+            if (reply.dataAvail() < 4 || reply.readInt() == 0) {
+                throw new IllegalStateException("missing file descriptor");
+            }
             if (code == TX_OPEN_FILE) {
                 pfd = ParcelFileDescriptor.CREATOR.createFromParcel(reply);
             } else {
@@ -1176,12 +1092,10 @@ public final class CompatFix {
                     pfd = afd.getParcelFileDescriptor();
                 }
             }
-            if (pfd == null) {
-                reply.setDataPosition(0);
-                return true;
-            }
+            if (pfd == null) throw new IllegalStateException("missing fd");
             int fd = pfd.getFd();
-            if (fd < 0 || (pre != null && pre.owned) || hasGrant) {
+            if (fd < 0) throw new IllegalStateException("invalid fd");
+            if ((pre != null && pre.owned) || hasGrant) {
                 reply.setDataPosition(0);
                 return true;
             }
@@ -1210,8 +1124,9 @@ public final class CompatFix {
             reply.setDataPosition(0);
             return true;
         } catch (Throwable th) {
-            Log.w(m0.b.a, "ProviderGuard: post-open inspect error", th);
             reply.setDataPosition(0);
+            reply.setDataSize(0);
+            writeDeniedException(reply, "unreadable file response", uri, callingUid);
             return true;
         } finally {
             closeQuietly(afd != null ? afd : pfd);
@@ -1225,9 +1140,10 @@ public final class CompatFix {
         List<ContentProviderOperation> ops;
         try {
             skipProviderCallerHeader(data);
-            data.readString(); // authority
+            if (Build.VERSION.SDK_INT >= 29) data.readString(); // authority
             int count = data.readInt();
-            if (count <= 0) {
+            if (count < 0) throw new IllegalArgumentException();
+            if (count == 0) {
                 data.setDataPosition(dataPos);
                 return false;
             }
@@ -1241,8 +1157,8 @@ public final class CompatFix {
                 ops.add(ContentProviderOperation.CREATOR.createFromParcel(data));
             }
         } catch (Throwable th) {
-            data.setDataPosition(dataPos);
-            return false;
+            writeDeniedException(reply, "unreadable provider request", null, callingUid);
+            return true;
         } finally {
             data.setDataPosition(dataPos);
         }
@@ -1269,29 +1185,37 @@ public final class CompatFix {
                     return true;
                 }
                 ContentValues cv = getCpoValues(op);
-                if (op.isInsert() || op.isUpdate()) {
-                    if (!isContentValuesAllowedForMedia(uri, cv, op.isInsert(), userId, cfg)) {
-                        writeDeniedException(reply, "applyBatch write outside allowed scope", uri, callingUid);
-                        return true;
-                    }
-                } else if (op.isDelete()) {
+                if (op.isUpdate() || op.isDelete()) {
                     PreCheckResult pre = preCheckMediaUri(provider, uri, userId, cfg);
-                    if (!pre.owned && (!pre.decided || !pre.allowed)) {
-                        writeDeniedException(reply, "applyBatch delete outside allowed scope", uri, callingUid);
+                    if (!pre.owned && (!pre.decided || !pre.allowed)
+                            && !hasDynamicUriGrant(uri, Binder.getCallingPid(), callingUid, true)) {
+                        writeDeniedException(reply, "unverified batch source", uri, callingUid);
                         return true;
                     }
                 }
+                if (op.isInsert() || op.isUpdate()) {
+                    if (cv == null || !isContentValuesAllowedForMedia(uri, cv, op.isInsert(), userId, cfg, false)) {
+                        writeDeniedException(reply, "applyBatch write outside allowed scope", uri, callingUid);
+                        return true;
+                    }
+                } else if (!op.isDelete() && !op.isAssertQuery()) {
+                    writeDeniedException(reply, "unsupported batch operation", uri, callingUid);
+                    return true;
+                }
             } else {
-                // DownloadProvider applyBatch
+                // DownloadProvider enforces record ownership. Do not allow unresolved placement values.
                 if (op.isInsert() || op.isUpdate()) {
                     ContentValues cv = getCpoValues(op);
-                    if (cv != null) {
-                        String hint = cv.getAsString("hint");
-                        if (hint != null && !isDownloadHintAllowed(hint, userId, cfg)) {
-                            writeDeniedException(reply, "applyBatch download hint outside allowed scope", uri, callingUid);
-                            return true;
-                        }
+                    String hint = cv == null ? null : cv.getAsString("hint");
+                    if (cv == null || hasBackRefValues(op)
+                            || (hint != null && !isDownloadHintAllowed(hint, userId, cfg))
+                            || cv.containsKey("_data")) {
+                        writeDeniedException(reply, "unverified download destination", uri, callingUid);
+                        return true;
                     }
+                } else if (!op.isDelete() && !op.isAssertQuery()) {
+                    writeDeniedException(reply, "unsupported download operation", uri, callingUid);
+                    return true;
                 }
             }
         }
@@ -1328,7 +1252,7 @@ public final class CompatFix {
             return; // Metadata-only update (e.g. IS_PENDING, TITLE) -> allow
         }
         int userId = callingUid / 100000;
-        if (!isContentValuesAllowedForMedia(uri, cv, false, userId, cfg)) {
+        if (!isContentValuesAllowedForMedia(uri, cv, false, userId, cfg, true)) {
             Log.w(m0.b.a, "ProviderGuard: blocked media update placement uri=" + uri + " uid=" + callingUid);
             throw new SecurityException("Permission Denial: writing " + uri + " requires permission");
         }
@@ -1343,7 +1267,7 @@ public final class CompatFix {
             return;
         }
         String hint = cv.getAsString("hint");
-        if (hint == null || (hint.indexOf("..") < 0 && hint.indexOf('\\') < 0)) {
+        if (hint == null || (hint.indexOf("..") < 0 && hint.indexOf('\\') < 0 && hint.indexOf('%') < 0)) {
             return;
         }
         try {
@@ -1357,7 +1281,7 @@ public final class CompatFix {
             }
             String canonical = canonicalizeLexicalPath(rawPath);
             if (canonical != null && !canonical.equals(rawPath)) {
-                cv.put("hint", "file://" + canonical);
+                cv.put("hint", Uri.fromFile(new java.io.File(canonical)).toString());
             }
         } catch (Throwable ignored) {
         }
@@ -1396,7 +1320,7 @@ public final class CompatFix {
                     ? new String[]{"_data", "relative_path", "owner_package_name"}
                     : new String[]{"_data"};
             cursor = queryDirect(provider, uri, proj);
-            if (cursor == null || !cursor.moveToFirst()) {
+            if (cursor == null || cursor.getCount() != 1 || !cursor.moveToFirst()) {
                 return new PreCheckResult(false, false, false);
             }
             if (Build.VERSION.SDK_INT >= 29) {
@@ -1609,24 +1533,28 @@ public final class CompatFix {
         return relLower.equals(f) || relLower.startsWith(f + "/");
     }
 
+    private static boolean hasParentSegment(String path) {
+        return path.indexOf("..") >= 0 && ("/" + path.replace('\\', '/') + "/").contains("/../");
+    }
+
     private static boolean isContentValuesAllowedForMedia(
-            Uri uri, ContentValues cv, boolean isInsert, int userId, ModulePackageConfig cfg) {
+            Uri uri, ContentValues cv, boolean isInsert, int userId, ModulePackageConfig cfg, boolean beforeRewrite) {
         if (cv == null) {
-            return !isInsert;
+            return false;
         }
         String dataPath = cv.getAsString("_data");
         String relPath = cv.getAsString("relative_path");
         if (cv.containsKey("_data") && cv.get("_data") != null) {
-            if (TextUtils.isEmpty(dataPath) || !isFdPathAllowed(dataPath, uri, userId, cfg, true)) {
+            if (TextUtils.isEmpty(dataPath) || !dataPath.startsWith("/") || hasParentSegment(dataPath) || !isFdPathAllowed(dataPath, uri, userId, cfg, beforeRewrite)) {
                 return false;
             }
         }
         if (cv.containsKey("relative_path") && cv.get("relative_path") != null) {
-            if (TextUtils.isEmpty(relPath)) {
+            if (TextUtils.isEmpty(relPath) || hasParentSegment(relPath)) {
                 return false;
             }
             String synth = "/storage/emulated/" + userId + "/" + relPath;
-            if (!isFdPathAllowed(synth, uri, userId, cfg, true)) {
+            if (!isFdPathAllowed(synth, uri, userId, cfg, beforeRewrite)) {
                 return false;
             }
         }
@@ -1637,7 +1565,7 @@ public final class CompatFix {
                 return false;
             }
             return isNormalizedEmulatedPathAllowed(
-                    "/storage/emulated/" + userId + "/" + defDir + "/_", userId, cfg, true);
+                    "/storage/emulated/" + userId + "/" + defDir + "/_", userId, cfg, beforeRewrite);
         }
         return true;
     }
@@ -1705,23 +1633,26 @@ public final class CompatFix {
         } else if (lower.equals("/sdcard")) {
             suffix = "";
         } else if (lower.startsWith("/data/media/")) {
-            suffix = stripLeadingUserSegment(canon.substring("/data/media/".length()));
+            return userStoragePath(canon.substring("/data/media/".length()), userId);
         } else if (lower.startsWith("/mnt/user/")
                 || lower.startsWith("/mnt/pass_through/")
                 || lower.startsWith("/mnt/androidwritable/")
                 || lower.startsWith("/mnt/installer/")) {
+            int outerStart = lower.indexOf('/', 5) + 1;
+            int outerEnd = lower.indexOf('/', outerStart);
+            if (outerEnd > outerStart && !Integer.toString(userId).equals(
+                    lower.substring(outerStart, outerEnd))) return null;
             int idx = lower.indexOf("/emulated/");
             if (idx > 0) {
-                suffix = stripLeadingUserSegment(canon.substring(idx + "/emulated/".length()));
+                return userStoragePath(canon.substring(idx + "/emulated/".length()), userId);
             }
         } else if (lower.startsWith("/mnt/runtime/")) {
             int idx = lower.indexOf("/emulated/");
             if (idx > 0) {
-                suffix = stripLeadingUserSegment(canon.substring(idx + "/emulated/".length()));
+                return userStoragePath(canon.substring(idx + "/emulated/".length()), userId);
             }
-        } else if (userId == 999 && lower.startsWith("/storage/emulated/0/")) {
-            // Dual-app / clone user 999: MediaProvider often reports host user 0 path prefix
-            suffix = canon.substring("/storage/emulated/0/".length());
+        } else if (lower.startsWith("/storage/emulated/")) {
+            return userStoragePath(canon.substring("/storage/emulated/".length()), userId);
         }
 
         if (suffix != null) {
@@ -1732,13 +1663,11 @@ public final class CompatFix {
         return canon;
     }
 
-    private static String stripLeadingUserSegment(String rest) {
+    private static String userStoragePath(String rest, int userId) {
         int slash = rest.indexOf('/');
-        if (slash < 0) {
-            return TextUtils.isDigitsOnly(rest) ? "" : rest;
-        }
-        String first = rest.substring(0, slash);
-        return TextUtils.isDigitsOnly(first) ? rest.substring(slash + 1) : rest;
+        String owner = slash < 0 ? rest : rest.substring(0, slash);
+        if (!Integer.toString(userId).equals(owner)) return null;
+        return "/storage/emulated/" + rest;
     }
 
     static String canonicalizeLexicalPath(String rawPath) {
@@ -1849,6 +1778,9 @@ public final class CompatFix {
                             cv.put(key, (Integer) val);
                         } else if (val instanceof Long) {
                             cv.put(key, (Long) val);
+                        } else if (val != null && ("_data".equals(key) || "relative_path".equals(key)
+                                || "hint".equals(key))) {
+                            return null;
                         } else if (val == null) {
                             cv.putNull(key);
                         }

@@ -124,7 +124,7 @@ final class DexPatcher {
         DexBackedDexFile origDex = new DexBackedDexFile(DEX_OPCODES, origBytes);
         DexBackedDexFile compatDex = new DexBackedDexFile(DEX_OPCODES, Main.readAllBytes(compatDexFile));
 
-        int[] hitCounts = new int[10]; // Track all 10 patched classes
+        int[] hitCounts = new int[12];
         List<ClassDef> outClasses = new ArrayList<>();
         for (ClassDef cd : origDex.getClasses()) {
             String t = cd.getType();
@@ -158,6 +158,12 @@ final class DexPatcher {
             } else if ("Lrikka/storageisolation/v;".equals(t)) {
                 outClasses.add(patchV(cd));
                 hitCounts[9]++;
+            } else if ("Lrikka/storageisolation/d1$a;".equals(t)) {
+                outClasses.add(patchClient(cd, true));
+                hitCounts[10]++;
+            } else if ("Lrikka/storageisolation/j0;".equals(t)) {
+                outClasses.add(patchClient(cd, false));
+                hitCounts[11]++;
             } else {
                 outClasses.add(cd);
             }
@@ -894,6 +900,34 @@ final class DexPatcher {
         return replaceMethods(cd, methods);
     }
 
+    private static ClassDef patchClient(ClassDef cd, boolean publish) throws IOException {
+        List<Method> methods = new ArrayList<>();
+        int hits = 0;
+        for (Method m : cd.getMethods()) {
+            if (m.getImplementation() == null || !(publish ? "run" : "onTransact").equals(m.getName())) {
+                methods.add(m);
+                continue;
+            }
+            MutableMethodImplementation impl = new MutableMethodImplementation(m.getImplementation());
+            List<BuilderInstruction> code = impl.getInstructions();
+            for (int i = 0; i < code.size(); i++) {
+                BuilderInstruction insn = code.get(i);
+                if (publish ? isFieldOp(insn, Opcode.SPUT_OBJECT, "Lrikka/storageisolation/d1;", "b")
+                        : isMethodCall(insn, "Ljava/util/List;", "iterator")) {
+                    int reg = publish ? ((OneRegisterInstruction) insn).getRegisterA()
+                            : ((FiveRegisterInstruction) insn).getRegisterC();
+                    impl.replaceInstruction(i, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, reg, 0, 0, 0, 0,
+                            publish ? mref(T_COMPAT, "publishClient", "V", "Lrikka/storageisolation/i0;")
+                                    : mref(T_COMPAT, "installSnapshot", "Ljava/util/Iterator;", "Ljava/util/List;")));
+                    hits++;
+                }
+            }
+            methods.add(replaceImpl(m, impl));
+        }
+        if (hits != 1) throw new IOException(cd.getType() + " client hook count=" + hits);
+        return replaceMethods(cd, methods);
+    }
+
     private static ClassDef patchC1(ClassDef cd) throws IOException {
         int patched = 0;
         List<Method> methods = new ArrayList<>();
@@ -912,14 +946,16 @@ final class DexPatcher {
                 if (sgetIdx < 0) {
                     throw new IOException("c1.binderDied: d1.a.clear() not found");
                 }
-                // Find the field `c1->a:IBinder` from instruction 0 (`iget-object v0, p0, c1->a`)
-                FieldReference fieldA = (FieldReference) ((ReferenceInstruction) insns.get(0)).getReference();
-                int regV0 = ((OneRegisterInstruction) insns.get(sgetIdx)).getRegisterA();
-                int regThis = ((TwoRegisterInstruction) insns.get(0)).getRegisterB();
-                impl.replaceInstruction(sgetIdx, new BuilderInstruction22c(Opcode.IGET_OBJECT, regV0, regThis, fieldA));
-                impl.replaceInstruction(sgetIdx + 1, new BuilderInstruction35c(
-                        Opcode.INVOKE_STATIC, 1, regV0, 0, 0, 0, 0,
-                        mref(T_COMPAT, "onClientBinderDied", "V", "Landroid/os/IBinder;")));
+                // Only the current connection may schedule a reconnect. Preserve the last policy.
+                impl.replaceInstruction(sgetIdx, new BuilderInstruction10x(Opcode.NOP));
+                impl.replaceInstruction(sgetIdx + 1, new BuilderInstruction10x(Opcode.NOP));
+                int binder = ((TwoRegisterInstruction) insns.get(0)).getRegisterA();
+                Label current = impl.newLabelForIndex(1);
+                impl.addInstruction(1, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 1, binder, 0, 0, 0, 0,
+                        mref(T_COMPAT, "onClientBinderDied", "Z", "Landroid/os/IBinder;")));
+                impl.addInstruction(2, new BuilderInstruction11x(Opcode.MOVE_RESULT, 1));
+                impl.addInstruction(3, new BuilderInstruction21t(Opcode.IF_NEZ, 1, current));
+                impl.addInstruction(4, new BuilderInstruction10x(Opcode.RETURN_VOID));
                 methods.add(replaceImpl(m, impl));
                 patched++;
             } else {
@@ -990,8 +1026,8 @@ final class DexPatcher {
                 int regTmp = (regUid == 0) ? 1 : 0; // v1 is unused before clearCallingIdentity
                 Label okLbl = impl.newLabelForIndex(uidMoveIdx + 1);
                 impl.addInstruction(uidMoveIdx + 1, new BuilderInstruction35c(
-                        Opcode.INVOKE_STATIC, 1, regUid, 0, 0, 0, 0,
-                        mref(T_SERVER_COMPAT, "canInsertFileMonitor", "Z", "I")));
+                        Opcode.INVOKE_STATIC, 2, regUid, impl.getRegisterCount() - 4, 0, 0, 0,
+                        mref(T_SERVER_COMPAT, "canInsertFileMonitor", "Z", "I", "Ljava/lang/String;")));
                 impl.addInstruction(uidMoveIdx + 2, new BuilderInstruction11x(Opcode.MOVE_RESULT, regTmp));
                 impl.addInstruction(uidMoveIdx + 3, new BuilderInstruction21t(Opcode.IF_NEZ, regTmp, okLbl));
                 impl.addInstruction(uidMoveIdx + 4, new BuilderInstruction10x(Opcode.RETURN_VOID));

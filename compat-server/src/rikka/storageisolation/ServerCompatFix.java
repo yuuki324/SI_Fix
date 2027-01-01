@@ -23,7 +23,6 @@ import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import rikka.storageisolation.server.e;
@@ -39,7 +38,6 @@ public final class ServerCompatFix implements Runnable {
     // Event-driven MediaProvider-restart mount recovery (zero kprobe, zero polling)
     private static final Object L = new Object();
     private static final HashMap<Integer, String> D = new HashMap<>();
-    private static final HashMap<Integer, String> P = new HashMap<>();
 
     private final e s;
     private final int u;
@@ -98,15 +96,17 @@ public final class ServerCompatFix implements Runnable {
         }
     }
 
-    public static boolean canInsertFileMonitor(int callingUid) {
-        if (callingUid == 0 || callingUid == 1000 || Build.VERSION.SDK_INT < 30) {
-            return true;
+    public static boolean canInsertFileMonitor(int callingUid, String pkg) {
+        if (callingUid == 0 || callingUid == 1000) return true;
+        try {
+            return (Build.VERSION.SDK_INT < 30
+                    || i0.\u6ca1\u6536\u732b\u62b1\u6795.contains(callingUid)
+                    || v2.\u574f\u8036() == callingUid % 100000
+                    || v2.\u7830\u7830\u7830() == callingUid % 100000)
+                    && v2.\u55e1\u55e1\u55e1(callingUid, false).contains(pkg);
+        } catch (RuntimeException ignored) {
+            return false;
         }
-        if (i0.\u6ca1\u6536\u732b\u62b1\u6795.contains(Integer.valueOf(callingUid))) {
-            return true;
-        }
-        int appId = callingUid % 100000;
-        return v2.\u574f\u8036() == appId || v2.\u7830\u7830\u7830() == appId;
     }
 
     public static void grantAndroid13PlusMediaPerms(PackageInfo pi, String pkg, int userId, int uid) {
@@ -115,17 +115,7 @@ public final class ServerCompatFix implements Runnable {
         }
         String[] perms = pi.requestedPermissions;
         int sdk = Build.VERSION.SDK_INT;
-        if (sdk >= 33 && in(perms, "android.permission.READ_EXTERNAL_STORAGE")) {
-            if (!in(perms, "android.permission.READ_MEDIA_IMAGES")) {
-                x2.\u6ca1\u6536\u732b\u62b1\u6795("android.permission.READ_MEDIA_IMAGES", pkg, uid);
-            }
-            if (!in(perms, "android.permission.READ_MEDIA_VIDEO")) {
-                x2.\u6ca1\u6536\u732b\u62b1\u6795("android.permission.READ_MEDIA_VIDEO", pkg, uid);
-            }
-            if (!in(perms, "android.permission.READ_MEDIA_AUDIO")) {
-                x2.\u6ca1\u6536\u732b\u62b1\u6795("android.permission.READ_MEDIA_AUDIO", pkg, uid);
-            }
-        }
+        // x2 already handles declared media permissions. Never force undeclared UID AppOps.
         if (sdk >= 34 && in(perms, "android.permission.READ_MEDIA_VISUAL_USER_SELECTED")) {
             x2.\u7830\u7830\u7830(userId, pi.applicationInfo.targetSdkVersion,
                     "android.permission.READ_MEDIA_VISUAL_USER_SELECTED", pkg);
@@ -154,15 +144,11 @@ public final class ServerCompatFix implements Runnable {
             return;
         }
         int userId = mediaUid / 100000;
-        String curDev = sd("/mnt/user/" + userId + "/emulated/" + userId);
         Integer userKey = Integer.valueOf(userId);
         String prevDev;
         synchronized (L) {
             prevDev = D.get(userKey);
-            if (prevDev == null) {
-                D.put(userKey, curDev != null ? curDev : "");
-                return;
-            }
+            if (prevDev == null) prevDev = "";
             if ("*".equals(prevDev) || "**".equals(prevDev)) {
                 D.put(userKey, "**");
                 return;
@@ -200,8 +186,10 @@ public final class ServerCompatFix implements Runnable {
         String finalDev = prevDev;
         try {
             File fuseDir = new File(fusePath);
+            // Allow the new FUSE mount to appear, including the first event after a service restart.
+            Thread.sleep(500L);
             String newDev = sd(fusePath);
-            for (int i = 0; i < 24; i++) {
+            for (int i = 0; i < 12; i++) {
                 if (newDev != null && !newDev.isEmpty() && !newDev.equals(prevDev) && fuseDir.canRead()) {
                     break;
                 }
@@ -243,37 +231,25 @@ public final class ServerCompatFix implements Runnable {
                 h0 cfg = i0.\u8868\u4ee5\u4e3a\u9171\u5c31\u8d62\u5566.get(Integer.valueOf(uid));
                 if (cfg == null) continue;
                 if ((cfg.\u8896\u5b50\u5c55\u5f00 == null || cfg.\u8896\u5b50\u5c55\u5f00.isEmpty())
-                        && (cfg.\u55e1\u55e1\u55e1 == null || cfg.\u55e1\u55e1\u55e1.isEmpty())) continue;
+                        && (cfg.\u55e1\u55e1\u55e1 == null || cfg.\u55e1\u55e1\u55e1.isEmpty())
+                        && (cfg.\u53ea\u662f\u8def\u8fc7\u7684\u9b54\u6cd5\u5c11\u5973 == null
+                            || cfg.\u53ea\u662f\u8def\u8fc7\u7684\u9b54\u6cd5\u5c11\u5973.isEmpty())) continue;
 
-                Integer pidKey = Integer.valueOf(pid);
-                int cnt = 0;
-                boolean skip = false;
-                synchronized (L) {
-                    String st = P.get(pidKey);
-                    if (st != null) {
-                        int sep = st.indexOf('|');
-                        if (sep > 0) {
-                            cnt = Integer.parseInt(st.substring(0, sep));
-                            skip = (cnt >= 4 || newDev.equals(st.substring(sep + 1)));
-                        }
-                    }
-                }
-                if (skip || !nm(pid, u, fusePath, newDev, cfg)) continue;
-
+                long inode = processInode(pid);
+                if (inode < 0) continue;
                 int flags = cfg.\u574f\u8036 | (!s.\u5192\u6ce1\u6ce1 ? 1024 : 0) | (s.\u6ca1\u6709\u94b1\u94b1 ? 8192 : 0);
-                int rc = l0.\u6ca1\u6536\u732b\u62b1\u6795(
-                        s.\u6ca1\u6536\u732b\u62b1\u6795,
-                        pid, uid, cfg.\u540e\u65b9\u9c7c\u96f7\u63a5\u8fd1, flags, cfg.\u597d\u997f\u5440,
-                        cfg.\u8896\u5b50\u5c55\u5f00, cfg.\u55e1\u55e1\u55e1, cfg.\u53ea\u662f\u8def\u8fc7\u7684\u9b54\u6cd5\u5c11\u5973);
-                synchronized (L) {
-                    P.put(pidKey, (cnt + 1) + "|" + newDev);
-                }
-                Log.i("StorageRedirect", "remount " + pid + ":" + uid + "=" + rc);
-            }
-            synchronized (L) {
-                Iterator<Integer> it = P.keySet().iterator();
-                while (it.hasNext()) {
-                    if (!new File("/proc/" + it.next()).exists()) it.remove();
+                // No per-PID success cache. Recheck actual mount state, even on the same device.
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    if (!nm(pid, u, fusePath, newDev, cfg)) break;
+                    if (processInode(pid) != inode || ru(pid) != uid || !newDev.equals(sd(fusePath))
+                            || i0.\u8868\u4ee5\u4e3a\u9171\u5c31\u8d62\u5566.get(uid) != cfg) break;
+                    int rc = l0.\u6ca1\u6536\u732b\u62b1\u6795(
+                            s.\u6ca1\u6536\u732b\u62b1\u6795,
+                            pid, uid, cfg.\u540e\u65b9\u9c7c\u96f7\u63a5\u8fd1, flags, cfg.\u597d\u997f\u5440,
+                            cfg.\u8896\u5b50\u5c55\u5f00, cfg.\u55e1\u55e1\u55e1, cfg.\u53ea\u662f\u8def\u8fc7\u7684\u9b54\u6cd5\u5c11\u5973);
+                    if (rc == 0 && !nm(pid, u, fusePath, newDev, cfg)) break;
+                    Log.w("StorageRedirect", "remount incomplete pid=" + pid + " rc=" + rc);
+                    if (attempt == 0) Thread.sleep(250L);
                 }
             }
         } catch (Throwable th) {
@@ -314,7 +290,10 @@ public final class ServerCompatFix implements Runnable {
                 try { br.close(); } catch (Throwable ignored) {}
             }
         }
-        if (!hasRoot) return false;
+        if (!hasRoot) {
+            Log.w("StorageRedirect", "Unverified isolation root for pid=" + pid);
+            return false;
+        }
         if (cfg.\u8896\u5b50\u5c55\u5f00 != null) {
             for (String d : cfg.\u8896\u5b50\u5c55\u5f00) {
                 if (st(fusePath, subPrefix, newDev, devs, d, d)) return true;
@@ -325,7 +304,20 @@ public final class ServerCompatFix implements Runnable {
                 if (pair != null && st(fusePath, subPrefix, newDev, devs, pair.first, pair.second)) return true;
             }
         }
+        if (cfg.\u53ea\u662f\u8def\u8fc7\u7684\u9b54\u6cd5\u5c11\u5973 != null && t.\u8868\u4ee5\u4e3a\u9171\u5c31\u8d62\u5566()) {
+            for (Pair<String, String> pair : cfg.\u53ea\u662f\u8def\u8fc7\u7684\u9b54\u6cd5\u5c11\u5973) {
+                if (pair != null && st(fusePath, subPrefix, newDev, devs, pair.second, pair.first)) return true;
+            }
+        }
         return false;
+    }
+
+    private static long processInode(int pid) {
+        try {
+            return Os.stat("/proc/" + pid).st_ino;
+        } catch (Exception e) {
+            return -1;
+        }
     }
 
     private static boolean st(
