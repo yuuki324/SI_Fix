@@ -78,6 +78,7 @@ public final class CompatFix {
 
     private static final Object sServiceBinderLock = new Object();
     private static IBinder sCurrentServiceBinder;
+    private static IBinder sStartupBinder;
     private static IBinder.DeathRecipient sCurrentServiceDeath;
 
     private static volatile int sMediaAppId = -1;
@@ -229,14 +230,21 @@ public final class CompatFix {
         }
         if (!consumeInitBudget(callingPid, callingUid, startTime)) return false;
 
-        sPendingAction2Binder.set(isolated ? realService : sNoopServiceStub);
+        if (isolated) {
+            synchronized (sServiceBinderLock) {
+                if (sCurrentServiceBinder != realService || sStartupBinder == null) return false;
+                sPendingAction2Binder.set(sStartupBinder);
+            }
+        } else {
+            sPendingAction2Binder.set(sNoopServiceStub);
+        }
         return true;
     }
 
     /**
      * Hooked into a1.a() action == 2 right before reply.writeStrongBinder(...).
-     * Returns the per-caller Binder resolved by preCheckSrBinder() (real IService for
-     * privileged/isolated callers, or sNoopServiceStub for unisolated apps).
+     * Returns the per-caller Binder resolved by preCheckSrBinder() (management service,
+     * restricted startup service, or no-op response).
      */
     public static IBinder getAction2ServiceBinder() {
         IBinder resolved = sPendingAction2Binder.get();
@@ -603,7 +611,11 @@ public final class CompatFix {
         }
     }
 
-    public static void registerServiceBinder(final IBinder strongBinder) {
+    public static void registerServiceBinder(final IBinder strongBinder, Parcel registration) {
+        // Older or unpatched daemons only send the original handle. Preserve mount startup
+        // for these installations. Never silently downgrade a malformed extended registration.
+        IBinder startup = registration.dataAvail() == 0 ? strongBinder : registration.readStrongBinder();
+        if (startup == null || registration.dataAvail() != 0) return;
         if (strongBinder == null) {
             return;
         }
@@ -614,6 +626,7 @@ public final class CompatFix {
                 } catch (Throwable ignored) {
                 }
             }
+            sStartupBinder = startup;
             a1.c = strongBinder;
             sCurrentServiceBinder = strongBinder;
             final IBinder.DeathRecipient recipient = new IBinder.DeathRecipient() {
@@ -623,6 +636,7 @@ public final class CompatFix {
                         if (sCurrentServiceBinder == strongBinder) {
                             a1.c = null;
                             a1.b.set(false);
+                            sStartupBinder = null;
                             sCurrentServiceBinder = null;
                             sCurrentServiceDeath = null;
                             Log.i(m0.b.a, "service is dead");
@@ -637,6 +651,7 @@ public final class CompatFix {
                 if (sCurrentServiceBinder == strongBinder) {
                     a1.c = null;
                     a1.b.set(false);
+                    sStartupBinder = null;
                     sCurrentServiceBinder = null;
                     sCurrentServiceDeath = null;
                 }

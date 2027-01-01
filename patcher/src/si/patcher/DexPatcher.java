@@ -28,6 +28,7 @@ import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction22c
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction22t;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction22x;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction30t;
+import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction12x;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction35c;
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile;
 import com.android.tools.smali.dexlib2.iface.ClassDef;
@@ -190,7 +191,7 @@ final class DexPatcher {
         DexBackedDexFile origDex = new DexBackedDexFile(DEX_OPCODES, origBytes);
         DexBackedDexFile compatDex = new DexBackedDexFile(DEX_OPCODES, Main.readAllBytes(compatServerDexFile));
 
-        int[] hitCounts = new int[4];
+        int[] hitCounts = new int[5];
         List<ClassDef> outClasses = new ArrayList<>();
         for (ClassDef cd : origDex.getClasses()) {
             String t = cd.getType();
@@ -207,6 +208,27 @@ final class DexPatcher {
             } else if ("Lrikka/storageisolation/j4;".equals(t)) {
                 rewritten = patchServerJ4(cd);
                 hitCounts[3]++;
+            } else if ("Lrikka/storageisolation/q;".equals(t)) {
+                List<Method> methods = new ArrayList<>();
+                for (Method method : cd.getMethods()) {
+                    if (method.getImplementation() == null) {
+                        methods.add(method);
+                        continue;
+                    }
+                    MutableMethodImplementation impl = new MutableMethodImplementation(method.getImplementation());
+                    for (int j = 0; j < impl.getInstructions().size(); j++) {
+                        BuilderInstruction call = impl.getInstructions().get(j);
+                        if (!isMethodCall(call, "Landroid/os/Parcel;", "writeStrongBinder")) continue;
+                        FiveRegisterInstruction regs = (FiveRegisterInstruction) call;
+                        impl.replaceInstruction(j, new BuilderInstruction35c(Opcode.INVOKE_STATIC, 2,
+                                regs.getRegisterC(), regs.getRegisterD(), 0, 0, 0,
+                                mref(T_SERVER_COMPAT, "writeRegistration", "V",
+                                        "Landroid/os/Parcel;", "Lrikka/storageisolation/server/e;")));
+                        hitCounts[4]++;
+                    }
+                    methods.add(replaceImpl(method, impl));
+                }
+                rewritten = replaceMethods(cd, methods);
             } else {
                 rewritten = cd;
             }
@@ -508,11 +530,20 @@ final class DexPatcher {
                     }
                 }
                 impl.replaceInstruction(sputIdx, new BuilderInstruction35c(
-                        Opcode.INVOKE_STATIC, 1, regBinder, 0, 0, 0, 0,
-                        mref(T_COMPAT, "registerServiceBinder", "V", "Landroid/os/IBinder;")));
+                        Opcode.INVOKE_STATIC, 2, regBinder, 8, 0, 0, 0,
+                        mref(T_COMPAT, "registerServiceBinder", "V", "Landroid/os/IBinder;", "Landroid/os/Parcel;")));
                 for (int i = sputIdx + 1; i <= linkIdx; i++) {
                     impl.removeInstruction(sputIdx + 1);
                 }
+
+                // v8 is unused on the v29.0.1 registration branch. p0 is overwritten by the binder.
+                int read = -1;
+                for (int j = 0; j < sputIdx; j++) {
+                    if (isMethodCall(impl.getInstructions().get(j), "Landroid/os/Parcel;", "readStrongBinder")) read = j;
+                }
+                if (read < 0 || regBinder != 9 || impl.getRegisterCount() != 11)
+                    throw new IOException("a1: unexpected registration layout");
+                impl.addInstruction(read, new BuilderInstruction12x(Opcode.MOVE_OBJECT, 8, regBinder));
 
                 // 1b. Action 2: replace `sget-object reg, a1->c` immediately before `Parcel->writeStrongBinder`
                 //     with `CompatFix.getAction2ServiceBinder()` so unisolated apps receive sNoopServiceStub.
@@ -1181,8 +1212,6 @@ final class DexPatcher {
     private static ClassDef patchServerX2(ClassDef cd) throws IOException {
         int patchedUidOps = 0;
         int patchedPkgOps = 0;
-        int patchedGrant = 0;
-        int patchedRevoke = 0;
         List<Method> methods = new ArrayList<>();
         for (Method m : cd.getMethods()) {
             MethodImplementation mi = m.getImplementation();
@@ -1200,71 +1229,13 @@ final class DexPatcher {
                 patchAppOpsNullReturn(impl, "setMode");
                 methods.add(replaceImpl(m, impl));
                 patchedPkgOps++;
-            } else if (containsString(mi, "android.permission.READ_MEDIA_IMAGES")
-                    && containsString(mi, "grantPermissions: applicationInfo of %s is null")) {
-                MutableMethodImplementation impl = new MutableMethodImplementation(mi);
-                List<BuilderInstruction> insns = impl.getInstructions();
-                // Insert ServerCompatFix.grantAndroid13PlusMediaPerms(p0, p1, p2, p3) right before
-                // the `sget v1, Build$VERSION->SDK_INT` that immediately precedes `READ_MEDIA_IMAGES`
-                int imgStrIdx = findConstString(insns, "android.permission.READ_MEDIA_IMAGES");
-                int sdkGetIdx = -1;
-                for (int i = imgStrIdx - 1; i >= Math.max(0, imgStrIdx - 6); i--) {
-                    if (isFieldOp(insns.get(i), Opcode.SGET, "Landroid/os/Build$VERSION;", "SDK_INT")) {
-                        sdkGetIdx = i;
-                        break;
-                    }
-                }
-                if (sdkGetIdx < 0) {
-                    throw new IOException("x2.grantPermissions: SDK_INT sget before READ_MEDIA_IMAGES not found");
-                }
-                int regs = impl.getRegisterCount();
-                int p0 = regs - 4, p1 = regs - 3, p2 = regs - 2, p3 = regs - 1;
-                int moved = insertBeforeMovingBranches(impl, sdkGetIdx, Collections.<BuilderInstruction>singletonList(
-                        new BuilderInstruction35c(
-                                Opcode.INVOKE_STATIC, 4, p0, p1, p2, p3, 0,
-                                mref(T_SERVER_COMPAT, "grantAndroid13PlusMediaPerms", "V",
-                                        "Landroid/content/pm/PackageInfo;", "Ljava/lang/String;", "I", "I"))));
-                if (moved < 1) {
-                    throw new IOException("x2.grantPermissions: expected incoming branch to SDK_INT check");
-                }
-                methods.add(replaceImpl(m, impl));
-                patchedGrant++;
-            } else if (containsString(mi, "android.permission.READ_MEDIA_IMAGES")
-                    && containsString(mi, "revokePermissions: pi.applicationInfo is null")) {
-                MutableMethodImplementation impl = new MutableMethodImplementation(mi);
-                List<BuilderInstruction> insns = impl.getInstructions();
-                // Insert ServerCompatFix.revokeAndroid14PlusMediaPerms(p0, p1, p2) right before
-                // `const/16 p3, 0x21` preceding `READ_MEDIA_IMAGES`
-                int imgStrIdx = findConstString(insns, "android.permission.READ_MEDIA_IMAGES");
-                int const33Idx = -1;
-                for (int i = imgStrIdx - 1; i >= Math.max(0, imgStrIdx - 4); i--) {
-                    if (insns.get(i).getOpcode() == Opcode.CONST_16) {
-                        const33Idx = i;
-                        break;
-                    }
-                }
-                if (const33Idx < 0) {
-                    throw new IOException("x2.revokePermissions: const/16 0x21 before READ_MEDIA_IMAGES not found");
-                }
-                int regs = impl.getRegisterCount();
-                int p0 = regs - 4, p1 = regs - 3, p2 = regs - 2;
-                int moved = insertBeforeMovingBranches(impl, const33Idx, Collections.<BuilderInstruction>singletonList(
-                        new BuilderInstruction35c(
-                                Opcode.INVOKE_STATIC, 3, p0, p1, p2, 0, 0,
-                                mref(T_SERVER_COMPAT, "revokeAndroid14PlusMediaPerms", "V",
-                                        "Landroid/content/pm/PackageInfo;", "Ljava/lang/String;", "I"))));
-                if (moved < 1) {
-                    throw new IOException("x2.revokePermissions: expected incoming branch to SDK_INT>=33 check");
-                }
-                methods.add(replaceImpl(m, impl));
-                patchedRevoke++;
             } else {
                 methods.add(m);
             }
         }
-        if (patchedUidOps != 1 || patchedPkgOps != 1 || patchedGrant != 1 || patchedRevoke != 1) {
+        if (patchedUidOps != 1 || patchedPkgOps != 1) {
             throw new IOException("x2 patch counts mismatch: uid=" + patchedUidOps
-                    + ", pkg=" + patchedPkgOps + ", grant=" + patchedGrant + ", revoke=" + patchedRevoke);
+                    + ", pkg=" + patchedPkgOps);
         }
         return replaceMethods(cd, methods);
     }
@@ -1506,23 +1477,5 @@ final class DexPatcher {
             }
         }
         return false;
-    }
-
-    private static boolean containsString(MethodImplementation mi, String value) {
-        for (Instruction insn : mi.getInstructions()) {
-            if (isConstString(insn, value)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static int findConstString(List<BuilderInstruction> insns, String value) throws IOException {
-        for (int i = 0; i < insns.size(); i++) {
-            if (isConstString(insns.get(i), value)) {
-                return i;
-            }
-        }
-        throw new IOException("const-string not found: " + value);
     }
 }

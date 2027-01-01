@@ -11,6 +11,8 @@ package rikka.storageisolation;
 
 import android.content.pm.PackageInfo;
 import android.os.Build;
+import android.os.Binder;
+import android.os.Parcel;
 import android.system.Os;
 import android.system.StructStat;
 import android.util.Log;
@@ -18,8 +20,6 @@ import android.util.Pair;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -32,8 +32,26 @@ import rikka.storageisolation.server.e;
  * merged into server-v355.dex on-device.
  */
 public final class ServerCompatFix implements Runnable {
-    private static volatile Class<?> cP, cA, cS;
-    private static volatile Method mP, mA, mS;
+    // This Binder lives in the service process. Local dispatch preserves the kernel caller
+    // identity, unlike proxying the transaction through system_server.
+    private static final class Startup extends Binder {
+        private final e service;
+
+        Startup(e server) { service = server; }
+
+        @Override
+        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
+            if (code != 10000 && code != 10002 && code != 10005) return false;
+            if (code != 10000 && (reply == null || (flags & FLAG_ONEWAY) != 0)) return false;
+            if (!i0.\u6ca1\u6536\u732b\u62b1\u6795.contains(Binder.getCallingUid())) return false;
+            return service.onTransact(code, data, reply, flags);
+        }
+    }
+
+    public static void writeRegistration(Parcel data, e service) {
+        data.writeStrongBinder(service);
+        data.writeStrongBinder(new Startup(service));
+    }
 
     // Event-driven MediaProvider-restart mount recovery (zero kprobe, zero polling)
     private static final Object L = new Object();
@@ -50,46 +68,13 @@ public final class ServerCompatFix implements Runnable {
     }
 
     public static List<?> getInstalledList(Object pm, String methodName, long flags, int userId) {
-        if (pm == null) {
-            return Collections.emptyList();
-        }
         try {
-            Class<?> pmClass = pm.getClass();
-            boolean isPkg = "getInstalledPackages".equals(methodName);
-            boolean isApp = !isPkg && "getInstalledApplications".equals(methodName);
-            Method m = isPkg && cP == pmClass ? mP
-                    : (isApp && cA == pmClass ? mA : null);
-            if (m == null) {
-                m = (Build.VERSION.SDK_INT >= 33)
-                        ? pmClass.getMethod(methodName, long.class, int.class)
-                        : pmClass.getMethod(methodName, int.class, int.class);
-                if (isPkg) {
-                    cP = pmClass;
-                    mP = m;
-                } else if (isApp) {
-                    cA = pmClass;
-                    mA = m;
-                }
-            }
-            Object slice = (Build.VERSION.SDK_INT >= 33)
-                    ? m.invoke(pm, Long.valueOf(flags), Integer.valueOf(userId))
-                    : m.invoke(pm, Integer.valueOf((int) flags), Integer.valueOf(userId));
-            if (slice == null) {
-                return Collections.emptyList();
-            }
-            Class<?> sliceClass = slice.getClass();
-            Method getList = mS;
-            if (getList == null || cS != sliceClass) {
-                getList = sliceClass.getMethod("getList");
-                cS = sliceClass;
-                mS = getList;
-            }
-            Object result = getList.invoke(slice);
-            return (result instanceof List) ? (List<?>) result : Collections.emptyList();
-        } catch (InvocationTargetException ex) {
-            Throwable cause = ex.getCause();
-            Log.w("PackageManagerApisWrapper", methodName, cause != null ? cause : ex);
-            return Collections.emptyList();
+            Class<?> c = pm.getClass();
+            Object slice = Build.VERSION.SDK_INT >= 33
+                    ? c.getMethod(methodName, long.class, int.class).invoke(pm, flags, userId)
+                    : c.getMethod(methodName, int.class, int.class).invoke(pm, (int) flags, userId);
+            Object rows = slice == null ? null : slice.getClass().getMethod("getList").invoke(slice);
+            return rows instanceof List ? (List<?>) rows : Collections.emptyList();
         } catch (Throwable th) {
             Log.w("PackageManagerApisWrapper", methodName, th);
             return Collections.emptyList();
@@ -109,28 +94,8 @@ public final class ServerCompatFix implements Runnable {
         }
     }
 
-    public static void grantAndroid13PlusMediaPerms(PackageInfo pi, String pkg, int userId, int uid) {
-        if (pi == null || pi.applicationInfo == null || pi.requestedPermissions == null) {
-            return;
-        }
-        String[] perms = pi.requestedPermissions;
-        int sdk = Build.VERSION.SDK_INT;
-        // x2 already handles declared media permissions. Never force undeclared UID AppOps.
-        if (sdk >= 34 && in(perms, "android.permission.READ_MEDIA_VISUAL_USER_SELECTED")) {
-            x2.\u7830\u7830\u7830(userId, pi.applicationInfo.targetSdkVersion,
-                    "android.permission.READ_MEDIA_VISUAL_USER_SELECTED", pkg);
-            x2.\u6ca1\u6536\u732b\u62b1\u6795("android.permission.READ_MEDIA_VISUAL_USER_SELECTED", pkg, uid);
-        }
-    }
-
-    public static void revokeAndroid14PlusMediaPerms(PackageInfo pi, String pkg, int userId) {
-        if (Build.VERSION.SDK_INT >= 34 && pi != null && pi.applicationInfo != null && pi.requestedPermissions != null
-                && in(pi.requestedPermissions, "android.permission.READ_MEDIA_VISUAL_USER_SELECTED")) {
-            x2.\u597d\u997f\u5440(userId, pi.applicationInfo.targetSdkVersion,
-                    "android.permission.READ_MEDIA_VISUAL_USER_SELECTED", pkg);
-        }
-    }
-
+    // Selected photos belong to the platform picker. A declaration only affects app
+    // classification, never the user's selection, permission state or AppOps.
     public static byte adjustStoragePermFlags(byte flags, PackageInfo pi) {
         if (Build.VERSION.SDK_INT >= 34 && pi != null && pi.requestedPermissions != null
                 && in(pi.requestedPermissions, "android.permission.READ_MEDIA_VISUAL_USER_SELECTED")) {
@@ -278,7 +243,8 @@ public final class ServerCompatFix implements Runnable {
                 String root = line.substring(s3 + 1, s4).replace("\\040", " ");
                 String mp = line.substring(s4 + 1, s5).replace("\\040", " ");
                 if (mp.equals(rootMp)) {
-                    if (cfg.\u597d\u997f\u5440 != null && root.contains(cfg.\u597d\u997f\u5440)) hasRoot = true;
+                    String path = relative(cfg.\u597d\u997f\u5440);
+                    hasRoot = !path.isEmpty() && root.endsWith("/" + path);
                 } else if (mp.startsWith(subPrefix)) {
                     devs.put(mp.toLowerCase(Locale.ENGLISH), dev);
                 }
@@ -320,20 +286,18 @@ public final class ServerCompatFix implements Runnable {
         }
     }
 
+    private static String relative(String path) {
+        if (path == null) return "";
+        int a = 0, b = path.length();
+        while (a < b && path.charAt(a) == '/') a++;
+        while (b > a && path.charAt(b - 1) == '/') b--;
+        return path.substring(a, b);
+    }
+
     private static boolean st(
             String fusePath, String subPrefix, String newDev, HashMap<String, String> devs, String src, String dst) {
-        if (src == null || dst == null) return false;
-        int a = 0, b = src.length();
-        while (a < b && src.charAt(a) == '/') a++;
-        while (b > a && src.charAt(b - 1) == '/') b--;
-        if (a >= b) return false;
-        String s = src.substring(a, b);
-        a = 0;
-        b = dst.length();
-        while (a < b && dst.charAt(a) == '/') a++;
-        while (b > a && dst.charAt(b - 1) == '/') b--;
-        if (a >= b) return false;
-        String d = dst.substring(a, b);
+        String s = relative(src), d = relative(dst);
+        if (s.isEmpty() || d.isEmpty()) return false;
         return new File(fusePath + "/" + s).exists()
                 && !newDev.equals(devs.get((subPrefix + d).toLowerCase(Locale.ENGLISH)));
     }

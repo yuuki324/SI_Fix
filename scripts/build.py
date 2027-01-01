@@ -323,7 +323,8 @@ def build_compat_server(java: str, javac: str, android_jar: str, d8_jar: str, de
         "rikka/storageisolation/server/e.java": (
             "package rikka.storageisolation.server;\n"
             "import java.util.concurrent.ExecutorService;\n"
-            "public final class e {\n"
+            "public final class e extends android.os.Binder {\n"
+            "    public boolean onTransact(int code, android.os.Parcel data, android.os.Parcel reply, int flags) { return false; }\n"
             "    public static ExecutorService \u7259\u818f\u56de\u6536;\n"
             "    public String \u6ca1\u6536\u732b\u62b1\u6795;\n"
             "    public boolean \u5192\u6ce1\u6ce1;\n"
