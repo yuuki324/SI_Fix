@@ -1,50 +1,49 @@
 # SI_Fix
 
-[简体中文](README_ZH.md) | **English**
+**简体中文** | [English](README_EN.md)
 
-An open-source (GPL-3.0) add-on fix module for **Storage Isolation (Zygisk Enhanced Mode v29.0.1 & Core Service v355)**, supporting **Magisk 24.0+**, **KernelSU**, and **APatch**.
+面向 **存储空间隔离（Zygisk 增强模式 v29.0.1 与核心服务 v355）** 的开源独立修复模块（GPL-3.0 协议），兼容 **Magisk 24.0+**、**KernelSU** 与 **APatch**。
 
-## What It Fixes
+## 修复内容
 
-1. **Background apps losing media access & folder detachment (Android 13+)**
-   - Handles supported IVold remount and unmount requests for isolated UIDs.
-   - Rechecks shared mounts when the media service starts. Recovery requires a verifiable isolation root.
-   - Adapts service and provider hooks for newer Android versions. OEM behavior needs device testing.
-   - Adjusts media permission handling without forcing undeclared media AppOps for legacy apps.
-2. **Preventing storage isolation leaks through system providers**
-   - Checks covered media and download operations, including file opens and batches. Ambiguous writes can be rejected, including legitimate requests on some providers.
-3. **100% CPU usage & battery drain (Android 16+ / ColorOS)**
-   - Fixes an infinite loop in the Zygisk companion when an app process disconnects unexpectedly.
-4. **Empty app list in Manager (Android 17)**
-   - Adapts app-list queries to the updated package manager return type.
-5. **Stability & security hardening**
-   - Prevents race conditions when the core service restarts, fixes a file descriptor leak when creating `.nomedia`, adds null-safety guards for media/download queries, restricts unauthorized file-monitor log writes, and preserves SELinux labels during atomic file replacement.
+1. **Android 13+ 后台应用媒体文件失联与共享目录脱落**
+   - 处理受支持的 IVold 重新挂载与卸载请求，降低隔离挂载脱落的风险。
+   - 媒体服务启动时检查共享目录挂载，无法核实隔离根挂载时记录告警并跳过。
+   - 适配新版系统服务与媒体库接口（含锁屏 Direct Boot 及多用户/分身下的系统提供程序识别），具体 ROM 仍需真机验证。
+   - 调整媒体权限处理，停止为旧应用强制设置未声明的媒体 AppOps，保留 Android 14+ 部分照片授权状态。
+2. **防系统媒体库与下载服务“侧漏”**
+   - 对已覆盖的媒体和下载操作检查文件打开、批处理与路径。无法确定归属的写入可能被拒绝，部分正常请求也可能受影响。
+3. **Android 16+ / ColorOS 伴随进程 CPU 满载耗电**
+   - 修复应用进程异常断开连接时，Zygisk 伴随进程陷入死循环导致核心占用 100% 与发热耗电的问题。
+4. **Android 17 管理器应用列表空白**
+   - 适配 Android 17 包管理接口的返回类型变化。
+5. **稳定性与安全性加固**
+   - 收紧进程启动阶段的 Binder 暴露面，修复核心服务重启回调竞态与开机 daemon 恢复时序竞态、创建 `.nomedia` 时的文件句柄泄漏、媒体/下载查询空值崩溃、未授权写入文件监控日志隐患，并在替换文件时保持原子性与 SELinux 上下文。
 
-## How It Works
+## 修复方式与版权说明
 
-- **No upstream binaries or code included:** This repository and its release ZIP contain **zero** original Storage Isolation files, native libraries, or binary diffs of upstream code.
-- **On-device patching at install time:** When you flash the module, the built-in open-source patcher verifies the exact checksums of the official v29.0.1 / v355 files already installed on your device, applies our clean-room patches locally, and saves backups to a root-only folder.
-- **Runtime costs** include startup identity checks, provider checks and event-driven mount inspection. See [verification and limits](AUDIT_FIXES.md).
-- **Licensing untouched:** Official app signatures and licensing checks are never modified.
+- **不包含任何原软件文件**：本仓库与构建产物均**不含**任何原版存储空间隔离程序、动态库或原代码切片，完全避免与原作者产生版权冲突。
+- **安装时本地就地修补**：刷入模块时，内置的开源修补程序会先校验你设备中**已安装的正版 v29.0.1 / v355 文件**的完整性，确认无误后再在本地完成修补，并将原文件备份至仅 root 可访问的目录。
+- **运行开销**包括启动时身份检查、部分媒体操作检查与事件触发的挂载扫描。详见[审查与验收记录](AUDIT_FIXES.md)。
+- **不触碰正版验证**：不修改官方管理器安装包，不触碰任何付费授权与签名校验逻辑。
 
-## Installation
+## 使用方法
 
-1. Install official **Storage Isolation** (Core Service **v355**) and **Zygisk Enhanced Mode v29.0.1**. The daemon patch requires the matching **arm64** build. Other ABIs receive only applicable module patches.
-2. Download `SI_Fix-v29.0.1.zip` from **Releases** (or **Actions** artifacts).
-3. Flash it in Magisk, KernelSU, or APatch Manager and reboot.
-4. Uninstall and reboot to request rollback. Only matching targets with verified original backups are restored. Unknown modifications or missing originals may block upgrades or cause a file to be skipped. If necessary, reinstall the matching official components.
+1. 请先安装官方正版 **存储空间隔离**（核心服务 **v355**）及官方 **Zygisk 增强模式 v29.0.1**。仅匹配的 **arm64** 核心服务支持 daemon 修补，其他架构只应用适用的模块补丁。
+2. 从本仓库的 **Releases**（或 **Actions** 构建产物）下载 `SI_Fix-v29.0.1.zip`。
+3. 在 Magisk / KernelSU / APatch 管理器中刷入并重启。
+4. 如需回退，卸载并重启。仅当当前文件和原始备份均通过校验时才还原。未知修改或缺少原件可能导致升级中止、卸载跳过个别文件，必要时请重装对应官方组件。
 
-## Building
+## 构建方式
 
-Push to GitHub to build automatically via GitHub Actions, or build locally with JDK 11+ and Android SDK (`ANDROID_HOME` set):
+本项目已配置 GitHub Actions，可直接在线构建；也可在本地配置 JDK 11+ 与 Android SDK（设置 `ANDROID_HOME`）后运行：
 
 ```bash
 python3 scripts/build.py
 ```
 
-The flashable package is written to `dist/SI_Fix-v29.0.1.zip`.
+构建产物将生成于 `dist/SI_Fix-v29.0.1.zip`。
 
-## License
+## 开源协议与免责声明
 
-Licensed under the [GNU General Public License v3.0](LICENSE).
-This project is an independent community fix and is not affiliated with the original Storage Isolation authors.
+本项目基于 [GNU General Public License v3.0](LICENSE) 开源，为社区独立维护的兼容性修复工具，与“存储空间隔离”原作者无隶属关系。
