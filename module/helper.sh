@@ -101,12 +101,47 @@ stock_sha() {
 }
 
 # Both add-ons use the same module id. Older builds had no per-file installation manifest.
+# Include official GitHub Release (v1.0.0 / v1.0.1) and local build digests, plus a structural
+# patcher probe strictly for pre-manifest installations (when $backup.installed is absent).
 known_previous() {
   case "$1:$2" in
-    main.dex:976eddd13f46873dbe09ee56467f78f3eff6c2b874e9929ac6d33b68cd534648|main.dex:22beaf1a32731c17b837b4e64cb7853a89af478b18a085b37618133bccc00bc4|main.dex:d6e3f5d4e4e1e4f5fbbc515f63c2f3de052e1d44e45e86f5069b3dcc6c672b82) return 0 ;;
-    daemon-v355.orig:3cece19e085c7c04cbe9482e541dff274a1ed091ea7a8c1cd286daf176f70737|daemon-v355.orig:14399563f535a3d00a7da575f6187006eb0bdf07c40374ae68046db0d645964a) return 0 ;;
+    main.dex:d8bafa8df0a010887a001b18ebd85080ce943d05a130abeca9fb8ef606a28e36|\
+    main.dex:e0f30100e2dbaa371fd20b6a2320ed933a0b8115b149326e80aca0540db31df3|\
+    main.dex:88587d5b0d96d32a9486384f6fd3d8f32a464329800904c6d720a0881f9ce36d|\
+    main.dex:976eddd13f46873dbe09ee56467f78f3eff6c2b874e9929ac6d33b68cd534648|\
+    main.dex:627381cdf300e7e52bb30b872e838c5a130db95a6318873580865d63bb6a87ec|\
+    main.dex:1a7fcbbf24cb4073f29f8bd29a8a634b7db50ab7a2cb5f0263fb7644fc93ddff|\
+    main.dex:22beaf1a32731c17b837b4e64cb7853a89af478b18a085b37618133bccc00bc4|\
+    main.dex:d6e3f5d4e4e1e4f5fbbc515f63c2f3de052e1d44e45e86f5069b3dcc6c672b82|\
+    main.dex:02c8b09a292b28559f649354534bb96e2502dfaa62697f7958b35d6784706e50) return 0 ;;
+    daemon-v355.orig:5191a0d827de24887815acc3c82dd0a6e12ac9a2c11ef528389d27aee67d70b8|\
+    daemon-v355.orig:9cf0d2516ae8335600760072ba95caf135bc705d1309095a74425ac9f4d6924e|\
+    daemon-v355.orig:d4d86058b052bea5676d79497b1b0f84416a0fb75cace6804412da5cc4a3e03b|\
+    daemon-v355.orig:3cece19e085c7c04cbe9482e541dff274a1ed091ea7a8c1cd286daf176f70737|\
+    daemon-v355.orig:14399563f535a3d00a7da575f6187006eb0bdf07c40374ae68046db0d645964a|\
+    daemon-v355.orig:9450edfa69d33e2524a7d5d6390b211a8478e200abfb33349f28b92074074d61) return 0 ;;
+    post-fs-data.sh:54aa92d3c9041701ebd2dacbc6d7a9fcb6f7b7e9dfacf9928370dd4bed65392d) return 0 ;;
   esac
-  [ -s "$3.installed" ] && [ "$(cat "$3.installed")" = "$2" ]
+  if [ -s "$3.installed" ]; then
+    [ "$(cat "$3.installed")" = "$2" ]
+    return $?
+  fi
+  case "$1" in
+    main.dex|daemon-v355.orig|zygisk/*.so)
+      if [ -n "$4" ] && [ -f "$4" ]; then
+        rm -f "$TMP_WORK/probe"
+        if build_target "$1" "$4" "$TMP_WORK/probe" >/dev/null 2>&1; then
+          rc=0
+        else
+          rc=$?
+        fi
+        rm -f "$TMP_WORK/probe"
+        [ "$rc" -eq 10 ] || [ "$rc" -eq 11 ]
+        return $?
+      fi
+      ;;
+  esac
+  return 1
 }
 
 # Only rename a verified copy with the correct label. Unlabelled test filesystems lack ls -Z.
@@ -207,7 +242,7 @@ patch_target() {
   patched=$(file_sha256 "$out")
   [ -n "$patched" ] && [ "$patched" != "$expected" ] || return 1
   if [ "$current" != "$expected" ] && [ "$current" != "$patched" ] &&
-      ! known_previous "$key" "$current" "$backup"; then
+      ! known_previous "$key" "$current" "$backup" "$live"; then
     ui_print "! $key: unrecognized modification, preserving current file"
     return 1
   fi
@@ -231,7 +266,22 @@ patch_target() {
 
 build_target() (
   case "$1" in
-    post-fs-data.sh) sed 's/^og -p w /log -p w /' "$2" > "$3" ;;
+    post-fs-data.sh)
+      while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+          'chmod 700 "$MODDIR"/starter')
+            printf '%s\n' \
+              'FIX_DIR="/data/adb/modules/si-v29-compat-fix"' \
+              'if [ -f "$FIX_DIR/post-fs-data.sh" ] && [ ! -f "$FIX_DIR/disable" ] && [ ! -f "$FIX_DIR/remove" ]; then' \
+              '  /system/bin/sh "$FIX_DIR/post-fs-data.sh"' \
+              'fi' \
+              "$line"
+            ;;
+          'og -p w '*) printf 'l%s\n' "$line" ;;
+          *) printf '%s\n' "$line" ;;
+        esac
+      done < "$2" > "$3"
+      ;;
     daemon-v355.orig) run_patcher "$MODPATH/patcher.dex" patch-daemon "$2" "$MODPATH/compat_server.dex" "$3" ;;
     main.dex) run_patcher "$MODPATH/patcher.dex" patch-main-dex "$2" "$MODPATH/compat_main.dex" "$3" ;;
     zygisk/*.so) abi=${1##*/}; run_patcher "$MODPATH/patcher.dex" patch-so "${abi%.so}" "$2" "$3" ;;

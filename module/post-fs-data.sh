@@ -1,5 +1,6 @@
 #!/system/bin/sh
 MODDIR=${0%/*}
+[ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ] || exit 0
 . "$MODDIR/helper.sh" || exit 1
 target="$SI_CFG/bin/daemon-v355"
 cache="$MODDIR/cache/daemon-v355"

@@ -16,6 +16,7 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.IContentProvider;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ProviderInfo;
 import android.content.res.AssetFileDescriptor;
@@ -86,9 +87,23 @@ public final class CompatFix {
 
     private static volatile Class<?> sCachedAuthPmClass;
     private static volatile Method sMethodResolveProvider;
+    private static volatile Method sMethodGetAppInfo;
     private static volatile Method sMethodGetPackagesForUid;
     private static volatile Method sMethodCheckUidPerm;
     private static volatile Method sMethodCheckPerm;
+
+    private static final int MATCH_DIRECT_BOOT_ANY =
+            PackageManager.MATCH_DIRECT_BOOT_AWARE | PackageManager.MATCH_DIRECT_BOOT_UNAWARE;
+    private static final int SYSTEM_APP_MASK =
+            ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP;
+    private static final String[] MEDIA_PROVIDER_PKGS = {
+            "com.google.android.providers.media.module",
+            "com.android.providers.media.module",
+            "com.android.providers.media"
+    };
+    private static final String[] DOWNLOAD_PROVIDER_PKGS = {
+            "com.android.providers.downloads"
+    };
 
     private static final String[] EMPTY_STRINGS = new String[0];
     private static final int INIT_ACTION2_BUDGET = 2;
@@ -447,8 +462,9 @@ public final class CompatFix {
                     return false;
                 }
                 ensureAuthPmMethods(pm.getClass());
+                int userId = callingUid / 100000;
                 if (cachedMedia < 10000) {
-                    int id = resolveProviderAppId(pm, "media");
+                    int id = resolveProviderAppId(pm, "media", MEDIA_PROVIDER_PKGS, userId);
                     if (id >= 10000) {
                         sMediaAppId = id;
                         if (appId == id) {
@@ -457,7 +473,7 @@ public final class CompatFix {
                     }
                 }
                 if (cachedDownloads < 10000) {
-                    int id = resolveProviderAppId(pm, "downloads");
+                    int id = resolveProviderAppId(pm, "downloads", DOWNLOAD_PROVIDER_PKGS, userId);
                     if (id >= 10000) {
                         sDownloadsAppId = id;
                         if (appId == id) {
@@ -471,7 +487,7 @@ public final class CompatFix {
                 String[] packages = getPackagesForUid(pm, callingUid);
                 if (packages != null) {
                     for (String pkg : packages) {
-                        if (hasPkgStorageIsolationPermission(pm, pkg, callingUid / 100000)) return true;
+                        if (hasPkgStorageIsolationPermission(pm, pkg, userId)) return true;
                     }
                 }
                 return false;
@@ -518,6 +534,7 @@ public final class CompatFix {
             return;
         }
         Method mResolve = null;
+        Method mGetAppInfo = null;
         Method mGetPkgs = null;
         Method mCheckUid = null;
         Method mCheckPerm = null;
@@ -525,6 +542,12 @@ public final class CompatFix {
             mResolve = (Build.VERSION.SDK_INT >= 33)
                     ? pmClass.getMethod("resolveContentProvider", String.class, long.class, int.class)
                     : pmClass.getMethod("resolveContentProvider", String.class, int.class, int.class);
+        } catch (Throwable ignored) {
+        }
+        try {
+            mGetAppInfo = (Build.VERSION.SDK_INT >= 33)
+                    ? pmClass.getMethod("getApplicationInfo", String.class, long.class, int.class)
+                    : pmClass.getMethod("getApplicationInfo", String.class, int.class, int.class);
         } catch (Throwable ignored) {
         }
         try {
@@ -540,30 +563,87 @@ public final class CompatFix {
         } catch (Throwable ignored) {
         }
         sMethodResolveProvider = mResolve;
+        sMethodGetAppInfo = mGetAppInfo;
         sMethodGetPackagesForUid = mGetPkgs;
         sMethodCheckUidPerm = mCheckUid;
         sMethodCheckPerm = mCheckPerm;
         sCachedAuthPmClass = pmClass;
     }
 
-    private static int resolveProviderAppId(Object pm, String authority) {
+    static int resolveProviderAppId(Object pm, String authority, String[] fallbackSystemPkgs, int callingUserId) {
+        int id = queryProviderByAuthority(pm, authority, 0);
+        if (id >= 10000) {
+            return id;
+        }
+        if (callingUserId > 0) {
+            id = queryProviderByAuthority(pm, authority, callingUserId);
+            if (id >= 10000) {
+                return id;
+            }
+        }
+        if (fallbackSystemPkgs != null) {
+            for (String pkg : fallbackSystemPkgs) {
+                id = querySystemAppId(pm, pkg, 0);
+                if (id >= 10000) {
+                    return id;
+                }
+                if (callingUserId > 0) {
+                    id = querySystemAppId(pm, pkg, callingUserId);
+                    if (id >= 10000) {
+                        return id;
+                    }
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static int queryProviderByAuthority(Object pm, String authority, int userId) {
         try {
             Method m = sMethodResolveProvider;
             if (m == null) {
                 return -1;
             }
             Object info = (Build.VERSION.SDK_INT >= 33)
-                    ? m.invoke(pm, authority, Long.valueOf(0L), Integer.valueOf(0))
-                    : m.invoke(pm, authority, Integer.valueOf(0), Integer.valueOf(0));
+                    ? m.invoke(pm, authority, Long.valueOf(MATCH_DIRECT_BOOT_ANY), Integer.valueOf(userId))
+                    : m.invoke(pm, authority, Integer.valueOf(MATCH_DIRECT_BOOT_ANY), Integer.valueOf(userId));
             if (info instanceof ProviderInfo) {
-                ProviderInfo pi = (ProviderInfo) info;
-                if (pi.applicationInfo != null && pi.applicationInfo.uid >= 10000) {
-                    return pi.applicationInfo.uid % 100000;
+                ApplicationInfo ai = ((ProviderInfo) info).applicationInfo;
+                if (isValidSystemProviderApp(ai)) {
+                    return ai.uid % 100000;
                 }
             }
         } catch (Throwable ignored) {
         }
         return -1;
+    }
+
+    private static int querySystemAppId(Object pm, String pkg, int userId) {
+        try {
+            Method m = sMethodGetAppInfo;
+            if (m == null) {
+                return -1;
+            }
+            Object info = (Build.VERSION.SDK_INT >= 33)
+                    ? m.invoke(pm, pkg, Long.valueOf(MATCH_DIRECT_BOOT_ANY), Integer.valueOf(userId))
+                    : m.invoke(pm, pkg, Integer.valueOf(MATCH_DIRECT_BOOT_ANY), Integer.valueOf(userId));
+            if (info instanceof ApplicationInfo) {
+                ApplicationInfo ai = (ApplicationInfo) info;
+                if (isValidSystemProviderApp(ai)) {
+                    return ai.uid % 100000;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
+    }
+
+    private static boolean isValidSystemProviderApp(ApplicationInfo ai) {
+        if (ai == null || ai.uid < 0 || (ai.flags & SYSTEM_APP_MASK) == 0) {
+            return false;
+        }
+        int appId = ai.uid % 100000;
+        return appId >= 10000 && appId < 90000;
     }
 
     private static String[] getPackagesForUid(Object pm, int uid) {

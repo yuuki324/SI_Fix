@@ -28,6 +28,7 @@ import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction22c
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction22t;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction22x;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction30t;
+import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction31i;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction12x;
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction35c;
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile;
@@ -40,6 +41,7 @@ import com.android.tools.smali.dexlib2.iface.ExceptionHandler;
 import com.android.tools.smali.dexlib2.iface.debug.DebugItem;
 import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction;
+import com.android.tools.smali.dexlib2.iface.instruction.NarrowLiteralInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction;
@@ -191,7 +193,7 @@ final class DexPatcher {
         DexBackedDexFile origDex = new DexBackedDexFile(DEX_OPCODES, origBytes);
         DexBackedDexFile compatDex = new DexBackedDexFile(DEX_OPCODES, Main.readAllBytes(compatServerDexFile));
 
-        int[] hitCounts = new int[5];
+        int[] hitCounts = new int[6];
         List<ClassDef> outClasses = new ArrayList<>();
         for (ClassDef cd : origDex.getClasses()) {
             String t = cd.getType();
@@ -229,6 +231,9 @@ final class DexPatcher {
                     methods.add(replaceImpl(method, impl));
                 }
                 rewritten = replaceMethods(cd, methods);
+            } else if ("Lrikka/storageisolation/v2;".equals(t)) {
+                rewritten = patchServerV2(cd);
+                hitCounts[5]++;
             } else {
                 rewritten = cd;
             }
@@ -1324,6 +1329,42 @@ final class DexPatcher {
         }
         if (patched != 1) {
             throw new IOException("j4 expected 1 patched <init>, got " + patched);
+        }
+        return replaceMethods(cd, methods);
+    }
+
+    private static ClassDef patchServerV2(ClassDef cd) throws IOException {
+        // MATCH_DIRECT_BOOT_AWARE | MATCH_DIRECT_BOOT_UNAWARE so provider authority resolution
+        // succeeds before User 0 unlocks CE storage (Direct Boot).
+        final int matchDirectBootAny = 0x000C0000;
+        int patched = 0;
+        List<Method> methods = new ArrayList<>();
+        for (Method m : cd.getMethods()) {
+            MethodImplementation mi = m.getImplementation();
+            if (mi != null && containsMethodCall(mi, "Landroid/content/pm/IPackageManager;", "resolveContentProvider")) {
+                MutableMethodImplementation impl = new MutableMethodImplementation(mi);
+                List<BuilderInstruction> insns = impl.getInstructions();
+                int constReplaced = 0;
+                for (int i = 0; i < insns.size(); i++) {
+                    BuilderInstruction bi = insns.get(i);
+                    if (bi.getOpcode() == Opcode.CONST_WIDE_16
+                            && ((NarrowLiteralInstruction) bi).getNarrowLiteral() == 0) {
+                        int reg = ((OneRegisterInstruction) bi).getRegisterA();
+                        impl.replaceInstruction(i, new BuilderInstruction31i(Opcode.CONST_WIDE_32, reg, matchDirectBootAny));
+                        constReplaced++;
+                    }
+                }
+                if (constReplaced != 1) {
+                    throw new IOException("v2.resolveContentProvider: expected 1 const-wide/16 0, got " + constReplaced);
+                }
+                methods.add(replaceImpl(m, impl));
+                patched++;
+            } else {
+                methods.add(m);
+            }
+        }
+        if (patched != 1) {
+            throw new IOException("v2 expected 1 patched resolveContentProvider method, got " + patched);
         }
         return replaceMethods(cd, methods);
     }
